@@ -544,6 +544,19 @@ class AppSettings {
     saveSoon(); // a drag fires many updates; one write when it settles
   }
 
+  /// Remembered top-left position (x, y) of the floating find/replace card
+  /// (editor/search_card.dart) inside the editor pane. Null = never dragged,
+  /// the card opens at its default spot. Per-machine UI state like
+  /// [dialogSizes]: written directly on [instance], NOT part of [_copyFrom].
+  (double, double)? searchCardPos;
+
+  void setSearchCardPos(double x, double y) {
+    final cur = searchCardPos;
+    if (cur != null && cur.$1 == x && cur.$2 == y) return;
+    searchCardPos = (x, y);
+    saveSoon(); // a drag fires many updates; one write when it settles
+  }
+
   Future<void> setSyntaxByExt(Map<String, String> m) async {
     final next = <String, String>{
       for (final e in m.entries)
@@ -886,6 +899,10 @@ class AppSettings {
         for (final e in dialogSizes.entries) e.key: [e.value.$1, e.value.$2],
       },
     },
+    'search': {
+      if (searchCardPos != null)
+        'cardPos': [searchCardPos!.$1, searchCardPos!.$2],
+    },
     'donation': {'hideButton': donateHidden},
     'session': {
       'window': {
@@ -1132,6 +1149,19 @@ class AppSettings {
               ((e.value as List)[1] as num).toDouble(),
             ),
     };
+
+    // Floating find/replace card position. (x, y) are pane-relative offsets,
+    // so a valid saved spot is >= 0; anything malformed falls back to null
+    // (the card then opens at its default spot). The card clamps on load too.
+    final cardPosRaw = _section(map['search'])['cardPos'];
+    searchCardPos = cardPosRaw is List &&
+            cardPosRaw.length == 2 &&
+            cardPosRaw[0] is num &&
+            cardPosRaw[1] is num &&
+            (cardPosRaw[0] as num) >= 0 &&
+            (cardPosRaw[1] as num) >= 0
+        ? ((cardPosRaw[0] as num).toDouble(), (cardPosRaw[1] as num).toDouble())
+        : null;
 
     final session = _section(map['session']);
     final win = _section(session['window']);

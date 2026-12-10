@@ -113,12 +113,13 @@ class FindInFilesPanelState extends State<FindInFilesPanel> {
   }
 
   Future<void> _pickFolder() async {
-    final dir = await FilePicker.getDirectoryPath(
+    // Desktop answers a file: URI; toFilePath() gives the native path.
+    final dir = await FilePicker.pickDirectory(
       initialDirectory: Directory(_folderCtl.text).existsSync()
           ? _folderCtl.text
           : null,
     );
-    if (dir != null) _folderCtl.text = dir;
+    if (dir != null) _folderCtl.text = dir.toFilePath();
   }
 
   /// Validate folder + query and compile the search; null (with the status

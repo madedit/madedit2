@@ -15,6 +15,7 @@ import 'l10n/app_localizations.dart';
 import 'settings/app_settings.dart';
 import 'settings/config_loader.dart';
 import 'src/rust/frb_generated.dart';
+import 'util/app_window.dart';
 import 'util/log.dart';
 import 'util/mac_files.dart';
 import 'util/single_instance.dart';
@@ -50,8 +51,8 @@ Future<void> main(List<String> args) async {
   }
 
   Log.instance.mark('single-instance claimed');
-  await windowManager.ensureInitialized();
-  Log.instance.mark('window_manager initialized');
+  final window = await AppWindow.resolve();
+  if (window == null) Log.instance.w('native window not found');  Log.instance.mark('native window resolved');
 
   // User settings (settings/settings.json): fonts / colours / thresholds /
   // startup preferences all come from here, and it must load first so we
@@ -141,18 +142,25 @@ Future<void> main(List<String> args) async {
   // Restore the window geometry saved in the last session (settings.json's
   // `session.window`); first run keeps the platform default size.
   final s = AppSettings.instance;
-  await windowManager.waitUntilReadyToShow(null, () async {
-    // A --new-window process skips the saved geometry (it would sit exactly
-    // on top of the primary window) and takes the platform default.
-    if (!newWindow && s.winW != null && s.winH != null) {
-      await windowManager.setBounds(
-        Rect.fromLTWH(s.winX ?? 100, s.winY ?? 100, s.winW!, s.winH!),
-      );
+  if (window != null) {
+    try {
+      // A --new-window process skips the saved geometry (it would sit exactly
+      // on top of the primary window) and takes the platform default.
+      if (!newWindow && s.winW != null && s.winH != null) {
+        window.bounds = Rect.fromLTWH(
+          s.winX ?? 100,
+          s.winY ?? 100,
+          s.winW!,
+          s.winH!,
+        ).toNative();
+      }
+      if (!newWindow && s.winMaximized) window.maximize();
+      window.show();
+      window.focus();
+    } catch (e) {
+      Log.instance.w('window restore failed: $e');
     }
-    if (!newWindow && s.winMaximized) await windowManager.maximize();
-    await windowManager.show();
-    await windowManager.focus();
-  });
+  }
 
   Log.instance.mark('window shown, runApp');
   runApp(MyApp(initialPaths: cliPaths, sessionEnabled: !newWindow));

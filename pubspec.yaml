@@ -1,5 +1,5 @@
 name: madedit2
-description: "A new Flutter project."
+description: "Fast, free and open-source text and hex editor for very large files."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.2+3
+version: 1.0.3+4
 
 environment:
   sdk: ^3.12.0
@@ -42,17 +42,17 @@ dependencies:
 
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
-  cupertino_icons: ^1.0.8
+  cupertino_icons: ^2.0.0
 
   # Cross-platform file picking for opening files / loading a custom keymap in the editor.
-  file_picker: ^13.1.0
+  file_picker: ^13.4.0
 
   # Syntax highlighting: tree-sitter backend in Rust, called cross-platform via flutter_rust_bridge (rust/ crate).
   rust_lib_madedit2:
     path: rust_builder
   flutter_rust_bridge: ^2.13.0
   docking: ^1.16.2
-  window_manager: ^0.5.2
+  window_manager: ^0.7.2
 
   # Opens the sponsor-page links of the donate dialog in the system browser.
   url_launcher: ^6.3.1
@@ -74,6 +74,7 @@ dependencies:
   # its combining marks, an emoji ZWJ sequence… is one Backspace / arrow).
   characters: ^1.4.1
   crypto: ^3.0.7
+  flutter_opencc_plus: ^0.1.4
 
 # App icon (assets/icons/madedit2.svg is the source of truth; the PNGs are
 # renders of it — madedit2.png full-bleed square, madedit2_android.svg/.png
@@ -99,6 +100,14 @@ flutter_launcher_icons:
   macos:
     generate: true
     image_path: "assets/icons/madedit2_macos.png"
+
+# FORK: tabbed_view is vendored locally (see third-party/tabbed_view/FORK.md)
+# because the tab-overflow menu behaviour (list all tabs; menu sized to its
+# content) lives only inside the package and has no external hook. docking
+# pins tabbed_view >=1.18.0 <1.19.0; keep the fork inside that range.
+dependency_overrides:
+  tabbed_view:
+    path: third-party/tabbed_view
 
 dev_dependencies:
   flutter_test:

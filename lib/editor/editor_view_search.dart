@@ -1,6 +1,6 @@
 part of 'editor_view.dart';
 
-mixin _EditorViewSearch on State<EditorView> {
+mixin _EditorViewSearch on State<EditorView> implements SearchCardHost {
   Document? get _doc;
   bool get _hexMode;
   bool get _opening;
@@ -222,8 +222,10 @@ mixin _EditorViewSearch on State<EditorView> {
     }
   }
 
+  @override
   void findNext() => _find(forward: true);
 
+  @override
   void findPrev() => _find(forward: false);
 
   // Replace the current hit (selection re-verified against the pattern —
@@ -492,208 +494,86 @@ mixin _EditorViewSearch on State<EditorView> {
     });
   }
 
-  Widget _buildSearchBar() {
-    Widget toggle(String label, String tooltip, bool on, VoidCallback flip) =>
-        Tooltip(
-          message: tooltip,
-          child: InkWell(
-            onTap: () {
-              flip();
-              _searchFocus.requestFocus();
-            },
-            borderRadius: BorderRadius.circular(4),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              decoration: BoxDecoration(
-                color: on ? _selColor : null,
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  color: on ? _fg : _gutterFg,
-                  fontSize: 12,
-                  fontFamily: editorMonoFont,
-                ),
-              ),
-            ),
-          ),
-        );
+  // ── SearchCardHost surface ──────────────────────────────────────────
+  // The public face of this mixin's state, consumed by the floating card
+  // (search_card.dart). The card is presentation plus dragging only; every
+  // action routes back through here so the caret queue and all search state
+  // stay owned by the editor. Esc/F3/shift+F3 and the alt toggles are
+  // handled by the card's own Focus wrapper (see search_card.dart).
 
-    Widget btn(IconData icon, String tooltip, VoidCallback? onTap) =>
-        IconButton(
-          icon: Icon(icon, size: 16),
-          tooltip: tooltip,
-          color: _gutterFg,
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-          onPressed: onTap,
-        );
+  @override
+  AppLocalizations get l10n => _l10n;
+  @override
+  TextEditingController get searchCtl => _searchCtl;
+  @override
+  TextEditingController get replaceCtl => _replaceCtl;
+  @override
+  FocusNode get searchFocus => _searchFocus;
+  @override
+  FocusNode get replaceFocus => _replaceFocus;
 
-    return Focus(
-      onKeyEvent: (node, e) {
-        if (e is! KeyDownEvent) return KeyEventResult.ignored;
-        if (e.logicalKey == LogicalKeyboardKey.escape) {
-          _closeSearch();
-          return KeyEventResult.handled;
-        }
-        if (e.logicalKey == LogicalKeyboardKey.f3) {
-          _find(forward: !Mods.shift);
-          return KeyEventResult.handled;
-        }
-        // VS Code's find-widget toggles: alt+c case, alt+r regex,
-        // alt+w whole word, alt+l in selection.
-        if (HardwareKeyboard.instance.isAltPressed && !_byteSearch) {
-          final k = e.logicalKey;
-          if (k == LogicalKeyboardKey.keyC) {
-            setState(() => _searchCase = !_searchCase);
-            _scheduleSearchMarks();
-            return KeyEventResult.handled;
-          }
-          if (k == LogicalKeyboardKey.keyR) {
-            setState(() => _searchRegex = !_searchRegex);
-            _scheduleSearchMarks();
-            return KeyEventResult.handled;
-          }
-          if (k == LogicalKeyboardKey.keyW) {
-            setState(() => _searchWord = !_searchWord);
-            _scheduleSearchMarks();
-            return KeyEventResult.handled;
-          }
-          if (k == LogicalKeyboardKey.keyL) {
-            _toggleSearchInSel();
-            return KeyEventResult.handled;
-          }
-        }
-        return KeyEventResult.ignored;
-      },
-      child: Container(
-        color: _chromeBg,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.search, size: 16, color: _gutterFg),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: TextField(
-                    controller: _searchCtl,
-                    focusNode: _searchFocus,
-                    style: TextStyle(color: _fg, fontSize: 13),
-                    cursorColor: _caretColor,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: _l10n.tr(
-                        _byteSearch ? 'search_hint_hex' : 'search_hint',
-                      ),
-                      hintStyle: TextStyle(color: _gutterFg, fontSize: 13),
-                    ),
-                    onSubmitted: (_) {
-                      _find(forward: true);
-                      _searchFocus.requestFocus(); // keep typing/enter cycling
-                    },
-                  ),
-                ),
-                const SizedBox(width: 4),
-                // Hex mode: bytes toggle; regex/case only apply to text.
-                if (_hexMode) ...[
-                  toggle('0x', _l10n.tr('tip_search_hex'), _searchHex, () {
-                    setState(() => _searchHex = !_searchHex);
-                    _scheduleSearchMarks();
-                  }),
-                  const SizedBox(width: 4),
-                ],
-                if (!_byteSearch) ...[
-                  toggle('.*', _l10n.tr('tip_search_regex'), _searchRegex, () {
-                    setState(() => _searchRegex = !_searchRegex);
-                    _scheduleSearchMarks();
-                  }),
-                  const SizedBox(width: 4),
-                  toggle('Aa', _l10n.tr('tip_search_case'), _searchCase, () {
-                    setState(() => _searchCase = !_searchCase);
-                    _scheduleSearchMarks();
-                  }),
-                  const SizedBox(width: 4),
-                  toggle('ab', _l10n.tr('tip_search_word'), _searchWord, () {
-                    setState(() => _searchWord = !_searchWord);
-                    _scheduleSearchMarks();
-                  }),
-                  const SizedBox(width: 4),
-                  toggle(
-                    '≡',
-                    _l10n.tr('tip_search_in_sel'),
-                    _searchInSel,
-                    _toggleSearchInSel,
-                  ),
-                  const SizedBox(width: 4),
-                ],
-                if (_searching)
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                else ...[
-                  btn(
-                    Icons.keyboard_arrow_up,
-                    _l10n.tr('tip_search_prev'),
-                    () => _find(forward: false),
-                  ),
-                  btn(
-                    Icons.keyboard_arrow_down,
-                    _l10n.tr('tip_search_next'),
-                    () => _find(forward: true),
-                  ),
-                ],
-                btn(Icons.close, _l10n.tr('tip_search_close'), _closeSearch),
-              ],
-            ),
-            if (_replaceOpen)
-              Row(
-                children: [
-                  Icon(Icons.find_replace, size: 16, color: _gutterFg),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: TextField(
-                      controller: _replaceCtl,
-                      focusNode: _replaceFocus,
-                      style: TextStyle(color: _fg, fontSize: 13),
-                      cursorColor: _caretColor,
-                      decoration: InputDecoration(
-                        isDense: true,
-                        border: InputBorder.none,
-                        hintText: _l10n.tr('replace_hint'),
-                        hintStyle: TextStyle(color: _gutterFg, fontSize: 13),
-                      ),
-                      onSubmitted: (_) {
-                        _replaceCurrent();
-                        _replaceFocus.requestFocus();
-                      },
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  TextButton(
-                    onPressed: _searching ? null : _replaceCurrent,
-                    child: Text(
-                      _l10n.tr('btn_replace'),
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: _searching ? null : _replaceAll,
-                    child: Text(
-                      _l10n.tr('btn_replace_all'),
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  ),
-                ],
-              ),
-          ],
-        ),
-      ),
-    );
+  @override
+  bool get regex => _searchRegex;
+  @override
+  bool get caseSensitive => _searchCase;
+  @override
+  bool get wholeWord => _searchWord;
+  @override
+  bool get inSel => _searchInSel;
+  @override
+  bool get hex => _searchHex;
+  @override
+  bool get hexMode => _hexMode;
+  @override
+  bool get searching => _searching;
+  @override
+  bool get replaceOpen => _replaceOpen;
+
+  @override
+  void toggleRegex() {
+    setState(() => _searchRegex = !_searchRegex);
+    _scheduleSearchMarks();
+  }
+
+  @override
+  void toggleCase() {
+    setState(() => _searchCase = !_searchCase);
+    _scheduleSearchMarks();
+  }
+
+  @override
+  void toggleWord() {
+    setState(() => _searchWord = !_searchWord);
+    _scheduleSearchMarks();
+  }
+
+  @override
+  void toggleHex() {
+    setState(() => _searchHex = !_searchHex);
+    _scheduleSearchMarks();
+  }
+
+  @override
+  void toggleInSel() => _toggleSearchInSel();
+
+  @override
+  void closeSearch() => _closeSearch();
+
+  @override
+  void replaceCurrent() => _replaceCurrent();
+
+  @override
+  void replaceAll() => _replaceAll();
+
+  @override
+  void searchSubmitted() {
+    _find(forward: true);
+    _searchFocus.requestFocus(); // keep typing/enter cycling
+  }
+
+  @override
+  void replaceSubmitted() {
+    _replaceCurrent();
+    _replaceFocus.requestFocus();
   }
 }

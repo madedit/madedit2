@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import '../util/win_file.dart';
 import 'encoding/text_codec.dart' show unitValueAt;
 
 /// Large-file backend: loads only the parts needed for editing/viewing.
@@ -25,7 +26,9 @@ class LargeFile {
   LargeFile._(this.path);
 
   final String path;
-  late RandomAccessFile _raf;
+  // Read handle: dart:io on POSIX, Win32 with FILE_SHARE_DELETE on Windows
+  // (see _ReadHandle below). The name is historical.
+  late _ReadHandle _raf;
   bool _rafOpen = false; // false once suspended/closed (see suspend/reopen)
   int _totalBytes = 0;
 
@@ -94,7 +97,7 @@ class LargeFile {
   /// the total line count are needed.
   static Future<LargeFile> open(String path, {int chunkSize = 1 << 20}) async {
     final lf = LargeFile._(path);
-    lf._raf = await File(path).open();
+    lf._raf = await _openHandle(path);
     lf._rafOpen = true;
     lf._totalBytes = await lf._raf.length();
     lf._chunkSize = chunkSize;
@@ -440,9 +443,18 @@ class LargeFile {
   /// (the replace did not happen); the chunk index is kept as is.
   Future<void> reopen() => _locked(() async {
     if (!_hasFile || _rafOpen) return;
-    _raf = await File(path).open();
+    _raf = await _openHandle(path);
     _rafOpen = true;
   });
+
+  /// dart:io opens without FILE_SHARE_DELETE on Windows, so any file we
+  /// keep open would block other processes (editors, patch tools, git,
+  /// installers) from renaming/atomically replacing it. Use a Win32 handle
+  /// there; POSIX rename never cared about open handles, keep dart:io.
+  static Future<_ReadHandle> _openHandle(String path) =>
+      Platform.isWindows
+      ? WinFile.open(path).then(_WinReadHandle.new)
+      : File(path).open().then(_IoReadHandle.new);
 
   Future<T> _locked<T>(Future<T> Function() op) {
     final completer = Completer<T>();
@@ -610,7 +622,9 @@ class LargeFile {
   // Chunk sizes are multiples of 4, so unit-aligned scanning stays aligned
   // within every chunk and units never straddle a chunk boundary.
   static void _scanIsolate(_ScanArgs a) {
-    final raf = File(a.path).openSync();
+    final _ReadHandle raf = Platform.isWindows
+        ? _WinReadHandle(WinFile.openSync(a.path))
+        : _IoReadHandle(File(a.path).openSync());
     final send = a.sendPort;
     final u = a.nlUnit;
     for (var c = a.startChunk; c < a.endChunk; c++) {
@@ -633,6 +647,67 @@ class LargeFile {
     send.send(const ['done']);
     raf.closeSync();
   }
+}
+
+/// The random-access read handle [LargeFile] uses. dart:io's
+/// [RandomAccessFile] on POSIX; a [WinFile] (Win32, FILE_SHARE_DELETE) on
+/// Windows — dart:io omits that sharing flag, and a file opened without it
+/// cannot be renamed or replaced by another process (see win_file.dart).
+/// Only the handful of members LargeFile actually calls.
+abstract class _ReadHandle {
+  Future<int> length();
+  Future<void> setPosition(int pos);
+  Future<Uint8List> read(int count);
+  Future<int> position();
+  Future<void> close();
+  // Sync variants: the parallel scan isolates.
+  void setPositionSync(int pos);
+  Uint8List readSync(int count);
+  void closeSync();
+}
+
+class _IoReadHandle implements _ReadHandle {
+  _IoReadHandle(this._f);
+  final RandomAccessFile _f;
+
+  @override
+  Future<int> length() => _f.length();
+  @override
+  Future<void> setPosition(int pos) => _f.setPosition(pos);
+  @override
+  Future<Uint8List> read(int count) => _f.read(count);
+  @override
+  Future<int> position() => _f.position();
+  @override
+  Future<void> close() => _f.close();
+  @override
+  void setPositionSync(int pos) => _f.setPositionSync(pos);
+  @override
+  Uint8List readSync(int count) => _f.readSync(count);
+  @override
+  void closeSync() => _f.closeSync();
+}
+
+class _WinReadHandle implements _ReadHandle {
+  _WinReadHandle(this._f);
+  final WinFile _f;
+
+  @override
+  Future<int> length() => _f.length();
+  @override
+  Future<void> setPosition(int pos) => _f.setPosition(pos);
+  @override
+  Future<Uint8List> read(int count) => _f.read(count);
+  @override
+  Future<int> position() => _f.position();
+  @override
+  Future<void> close() => _f.close();
+  @override
+  void setPositionSync(int pos) => _f.setPositionSync(pos);
+  @override
+  Uint8List readSync(int count) => _f.readSync(count);
+  @override
+  void closeSync() => _f.closeSync();
 }
 
 /// Line number of the line containing [offset], and whether it is exact.

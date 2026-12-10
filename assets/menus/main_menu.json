@@ -14,6 +14,7 @@
         { "labelKey": "item_reload", "action": "file.reload", "icon": "refresh" },
         { "labelKey": "item_read_only", "action": "file.readOnly" },
         { "labelKey": "item_print", "action": "file.print", "icon": "print" },
+        { "labelKey": "item_export_html", "action": "file.exportHtml" },
         { "labelKey": "item_build_index", "action": "file.buildIndex", "icon": "format_list_numbered" },
         { "type": "separator" },
         { "labelKey": "item_close_tab", "shortcut": "Ctrl+W", "action": "file.closeTab", "icon": "close" },

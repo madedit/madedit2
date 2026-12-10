@@ -44,7 +44,9 @@ import 'checksum.dart';
 import 'clipboard_history.dart';
 import 'column_editor.dart';
 import 'search.dart';
+import 'search_card.dart';
 import 'script_transform.dart';
+import 'zh_convert.dart';
 import 'text_stats.dart';
 import 'soft_wrap.dart';
 import 'tab_expand.dart';
@@ -284,6 +286,14 @@ class EditorController extends ChangeNotifier {
   // ── Exposed state (safe defaults while not yet attached) ──
   String? get name => _view?._name;
   bool get modified => _view?._modified ?? false;
+
+  /// The file vanished from disk (deleted by another program). Saving
+  /// re-creates it; the tab title shows a marker while this is true.
+  bool get fileMissing => _view?._fileMissing ?? false;
+
+  /// The same-word backlit word ("smart highlighting"), or null. The
+  /// painter is handed exactly this on every build.
+  String? get smartWord => _view?._smartWord;
   bool get saving => _view?._saving ?? false;
 
   /// Read-only mode (File → Read-only mode; turned on automatically for unwritable files).
@@ -834,6 +844,13 @@ class _EditorViewState extends State<EditorView>
   // the stamp still tracks the disk, the prompt never comes back until a
   // different file is loaded into this pane.
   bool _extPromptSuppressed = false;
+
+  // File deleted externally: two consecutive checks that cannot see it (a
+  // single miss is normally another tool's atomic save passing through). A
+  // state to display, not a prompt to answer: tab marker + one toast; the
+  // next save re-creates the file.
+  int _missingStreak = 0;
+  bool _fileMissing = false;
   final _jumpCtrl = TextEditingController();
   @override
   final _focus = FocusNode();
@@ -2273,7 +2290,7 @@ class _EditorViewState extends State<EditorView>
         s = await doc.lineStartOf(_caretOffset);
         e = await doc.lineEndOf(s);
       }
-    } else if (!lineOps.contains(op)) {
+    } else if (!lineOps.contains(op) && !isZhConvertOp(op)) {
       return;
     } else if (hasSel) {
       s = await doc.lineStartOf(_selStart);
@@ -2290,6 +2307,12 @@ class _EditorViewState extends State<EditorView>
       e = doc.length;
     }
     if (e <= s) return;
+    // Chinese conversion streams through the transform core instead of
+    // loading the range, so it skips the whole-block byte guard.
+    if (isZhConvertOp(op)) {
+      await _zhConvertLines(doc, op, s, e);
+      return;
+    }
     if (e - s > _blockMaxBytes) {
       _toast(_l10n.trf('toast_sel_too_large_copy', [_blockMaxBytes >> 20]));
       return;
@@ -2314,6 +2337,54 @@ class _EditorViewState extends State<EditorView>
     _setModified(_undo.isDirty);
     await _afterEdit();
   });
+
+  // Edit → Chinese Conversion: streamed Simplified/Traditional run over
+  // [s, e) (whole lines, see transformLines). Mirrors _runUserScript's
+  // result handling: the reverses of even a failed run stay undoable,
+  // unencodable characters report the codec fallback, then a count toast.
+  Future<void> _zhConvertLines(Document doc, String op, int s, int e) async {
+    LineTransformResult res;
+    try {
+      res = await applyZhConvert(doc, op, start: s, end: e, newline: _newline);
+    } catch (err) {
+      // Most likely the native OpenCC library or its dictionaries.
+      _toast(_l10n.trf('toast_zh_error', ['$err']));
+      return;
+    }
+    if (res.reverses.isNotEmpty) {
+      _undo.push(ReverseEdit.group(res.reverses.reversed.toList()));
+      _undo.breakCoalescing();
+      _colBlock = null;
+      _selAnchor = null;
+      _lastMatchStart = _lastMatchEnd = null;
+      if (_caretOffset > doc.length) _caretOffset = doc.length;
+      _goalColumn = null;
+      _setModified(_undo.isDirty);
+      await _afterEdit();
+    }
+    if (res.error != null) {
+      _toast(_l10n.trf('toast_zh_error', [res.error!]));
+      return;
+    }
+    if (res.fallbackCount > 0) {
+      _toast(
+        _l10n.trf('toast_unencodable_many', [
+          res.fallbackCount,
+          doc.codec.name,
+        ]),
+      );
+    }
+    _toast(
+      res.changedLines == 0
+          ? _l10n.tr('toast_zh_no_change')
+          : res.skippedLong > 0
+          ? _l10n.trf('toast_zh_done_skipped', [
+              res.changedLines,
+              res.skippedLong,
+            ])
+          : _l10n.trf('toast_zh_done', [res.changedLines]),
+    );
+  }
 
   @override
   void moveLine(int dir) => _enqueueCaret(() async {
@@ -4332,12 +4403,25 @@ class _EditorViewState extends State<EditorView>
   // per build, which is cheap (a substring of one row).
   String? _smartWord;
 
+  // The word is a pure function of the selection — not of the viewport.
+  // Rows only exist for the visible window, so when the selection's line
+  // scrolls out, the last extraction is kept (VS Code semantics: occurrences
+  // on visible lines stay lit while the selection itself is off screen).
+  // Only a changed selection, or re-extraction while the line is visible
+  // (edits can change the word), replaces the cache.
+  (int, int)? _smartWordSel;
+
   String? _computeSmartWord() {
     if (_hexMode || _columnMode) return null;
     final s = _selStart, e = _selEnd;
     if (e <= s || e - s > 256) return null;
+    final cached = _smartWordSel == (s, e) ? _smartWord : null;
     final ri = _rowIndexOf(s);
-    if (ri < 0) return null;
+    // The selection's row is outside the row window (scrolled above or
+    // below): keep the cached word rather than dropping the marks.
+    if (ri < 0 || s >= _rows[ri].offset + _rows[ri].contentBytes + 1) {
+      return cached;
+    }
     final row = _rows[ri];
     if (e > row.offset + row.contentBytes) return null; // spans rows
     final text = row.text;
@@ -4350,7 +4434,9 @@ class _EditorViewState extends State<EditorView>
     // Whole word only: not glued to more word characters on either side.
     if (a > 0 && _charClassAt(text, a - 1) == 0) return null;
     if (b < text.length && _charClassAt(text, b) == 0) return null;
-    return text.substring(a, b);
+    _smartWordSel = (s, e);
+    _smartWord = text.substring(a, b);
+    return _smartWord;
   }
 
   // Double-click: select the run under the pointer — letters/digits/_ make a
@@ -5787,7 +5873,11 @@ class _EditorViewState extends State<EditorView>
     if (path != _path) _rtlLayoutManual = false;
     // And for the external-change prompt: "don't ask again" was about the file
     // the user was looking at, not whatever this pane opens next.
-    if (path != _path) _extPromptSuppressed = false;
+    if (path != _path) {
+      _extPromptSuppressed = false;
+      _missingStreak = 0;
+      _fileMissing = false;
+    }
     final file = await Document.open(path, scanOriginalLineFeeds: false);
     await _recordDiskStamp(path);
     await _applyEditorConfig(path);
@@ -5961,6 +6051,14 @@ class _EditorViewState extends State<EditorView>
       final st = await File(path).stat();
       _diskMtimeUs = st.modified.microsecondsSinceEpoch;
       _diskSize = st.size;
+      // Reaching this means the file exists right now (a save just recreated
+      // it after an external delete): drop the marker without waiting for the
+      // next change check.
+      _missingStreak = 0;
+      if (_fileMissing) {
+        _fileMissing = false;
+        _bump();
+      }
     } catch (_) {
       _diskMtimeUs = null;
       _diskSize = null;
@@ -6146,8 +6244,25 @@ class _EditorViewState extends State<EditorView>
       return;
     }
     // Missing can be transient (another editor's atomic delete+rename replace);
-    // the next check sees the new file's stamp.
-    if (st.type == FileSystemEntityType.notFound) return;
+    // only two consecutive misses count as a real external delete. And that
+    // is still a state to display, not a modal to answer: nothing can be
+    // "reloaded" from a deleted file, and the next save re-creates it.
+    if (st.type == FileSystemEntityType.notFound) {
+      if (++_missingStreak >= 2 && !_fileMissing) {
+        _fileMissing = true;
+        _bump(); // tab title shows the marker live
+        if (!_extPromptSuppressed) _toast(_l10n.tr('file_missing_toast'));
+      }
+      return;
+    }
+    _missingStreak = 0;
+    if (_fileMissing) {
+      // Back on disk (recreated or replaced): the stamp mismatch below (or a
+      // matching file coming back) clears the marker; the usual prompt takes
+      // care of any content change.
+      _fileMissing = false;
+      _bump();
+    }
     final mtime = st.modified.microsecondsSinceEpoch;
     if (mtime == _diskMtimeUs && st.size == _diskSize) return;
     // Adopt the seen stamp BEFORE prompting: "ignore" means don't ask again
@@ -6242,6 +6357,8 @@ class _EditorViewState extends State<EditorView>
     _diskMtimeUs = null;
     _diskSize = null;
     _extPromptSuppressed = false;
+    _missingStreak = 0;
+    _fileMissing = false;
     _bookmarks.clear();
     _bookmarksPath = null;
     _bookmarksView = const {};
@@ -7811,13 +7928,13 @@ class _EditorViewState extends State<EditorView>
               builder: (ctx, box) {
                 // A docking split can squeeze a pane to a few pixels; the
                 // fixed-height bars would overflow the Column then, so shed
-                // them (status first, input bars next) and keep only the
-                // shrinkable editor viewport.
+                // them (status first, the goto bar next) and keep only the
+                // shrinkable editor viewport. The find/replace card floats
+                // over the pane instead, so it is not gated here.
                 final showStatus = box.maxHeight >= 64;
                 final showBars = box.maxHeight >= 170;
-                return Column(
+                final body = Column(
                   children: [
-                    if (showBars && _searchOpen) _buildSearchBar(),
                     if (showBars && _gotoOpen) _buildGotoBar(),
                     Expanded(
                       child: LayoutBuilder(
@@ -8101,6 +8218,17 @@ class _EditorViewState extends State<EditorView>
                       ),
                     ),
                     if (showStatus) _statusBar(file),
+                  ],
+                );
+                // The floating find/replace card hovers over the pane: no
+                // Column slot (so the viewport never resizes when it opens)
+                // and hits under the card itself still pass through to the
+                // text everywhere except the card.
+                return Stack(
+                  children: [
+                    body,
+                    if (_searchOpen)
+                      Positioned.fill(child: SearchCard(host: this)),
                   ],
                 );
               },

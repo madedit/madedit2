@@ -139,12 +139,13 @@ class FileExplorerPanelState extends State<FileExplorerPanel> {
   static const double _rowH = 22;
 
   Future<void> _chooseRoot() async {
-    final dir = await FilePicker.getDirectoryPath(
+    // Desktop answers a file: URI; toFilePath() gives the native path.
+    final dir = await FilePicker.pickDirectory(
       initialDirectory: Directory(widget.root).existsSync()
           ? widget.root
           : null,
     );
-    if (dir != null) widget.onRootChanged(dir);
+    if (dir != null) widget.onRootChanged(dir.toFilePath());
   }
 
   void _goUp() {

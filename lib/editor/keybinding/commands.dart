@@ -311,6 +311,13 @@ class CommandRegistry {
       'removeEmptyLines',
       'trimTrailing',
       'reverseLines',
+      // Encoding menu bottom: Chinese conversion (zh_convert.dart, streamed + word level).
+      'zhToSimplified',
+      'zhToTraditional',
+      'zhToTraditionalHk',
+      'zhHkToSimplified',
+      'zhToSimplifiedTerms',
+      'zhToTraditionalTerms',
     ]) {
       r.register('edit.$op', (ed, a, n) => ed.transformLines(op));
     }

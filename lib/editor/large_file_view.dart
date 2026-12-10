@@ -26,6 +26,7 @@ import '../settings/donate_page.dart';
 import '../settings/file_assoc_page.dart';
 import '../settings/font_settings_page.dart';
 import '../settings/settings_page.dart';
+import '../util/app_window.dart';
 import '../util/dispose_later.dart';
 import '../util/log.dart';
 import '../util/mac_files.dart';
@@ -45,6 +46,7 @@ import 'macro.dart';
 import 'merge_view.dart';
 import 'outline.dart';
 import 'outline_panel.dart';
+import 'export_html_page.dart';
 import 'print_page.dart';
 import 'run_commands.dart';
 import 'clipboard_history.dart';
@@ -52,6 +54,7 @@ import '../settings/column_editor_page.dart';
 import '../settings/run_page.dart';
 import 'user_script.dart';
 import 'wasm_grammar.dart';
+import 'zh_convert.dart';
 import 'file_explorer.dart' show baseName;
 import 'quick_open.dart' show scanFilesUnder;
 
@@ -92,8 +95,7 @@ class LargeFileEditorPage extends StatefulWidget {
   State<LargeFileEditorPage> createState() => _LargeFileEditorPageState();
 }
 
-class _LargeFileEditorPageState extends State<LargeFileEditorPage>
-    with WindowListener {
+class _LargeFileEditorPageState extends State<LargeFileEditorPage> {
   // Docking layout (root == null = no file open yet). A ChangeNotifier, so
   // changes repaint automatically.
   final DockingLayout _layout = _FixedDockingLayout();
@@ -128,9 +130,11 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _menuBarFocus.requestFocus();
     _menuBarCtl.open();
   }
+
   final Map<int, String> _paths = {};
   int _nextId = 1;
-  int? _activeId; // currently active item id (target of menubar/AppBar commands)
+  int?
+  _activeId; // currently active item id (target of menubar/AppBar commands)
 
   // Menubar (native MenuBar; structure defined by JSON, text localized via ARB).
   List<MenuNode> _menus = const [];
@@ -370,10 +374,12 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
   // full sweep runs on window focus).
   Timer? _extCheckTimer;
 
-  // False until window_manager responds — i.e. a real native window exists.
-  // Widget tests have none: session saving is disabled there so tests never
-  // write a settings.json.
-  bool _windowReady = false;
+  // The native window main() resolved (AppWindow). Widget tests never run
+  // main(), so there is none: session saving is disabled there so tests
+  // never write a settings.json.
+  Window? get _window => AppWindow.current;
+  bool get _windowReady => _window != null;
+  ListenerId? _windowListenerId;
 
   EditorController? get _active =>
       _activeId == null ? null : _controllers[_activeId];
@@ -408,7 +414,14 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _refreshMacroNames();
     _loadRunCommands();
     _layout.addListener(_scheduleSessionSave);
-    windowManager.addListener(this);
+    // Window events, including the close request we intercept so the
+    // session gets its final (exact-caret) save.
+    try {
+      _windowListenerId = _window?.addListener(_onWindowEvent);
+    } catch (e) {
+      Log.instance.w('window listener not installed: $e');
+    }
+    _cacheWindowState(); // baseline before any resize/move event
     // Single-instance handoff: a second launch's file paths arrive here.
     // (null in widget tests / when the guard could not claim.)
     SingleInstance.current?.onArgs = _onForwardedPaths;
@@ -422,14 +435,6 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
       const Duration(seconds: 3),
       (_) => _active?.checkExternalChange(),
     );
-    // Intercept close so the session gets its final (exact-caret) save.
-    () async {
-      try {
-        await windowManager.setPreventClose(true);
-        _windowReady = true;
-        await _cacheWindowState(); // baseline before any resize/move event
-      } catch (_) {} // headless tests: no native window
-    }();
     if (!widget.sessionEnabled) {
       // --new-window: do not restore the session (it belongs to the main
       // window); open a blank document plus the command-line files.
@@ -530,13 +535,19 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
 
   // Window geometry is cached into the settings fields as it changes, so
   // the close path never has to query the (possibly already hidden) window.
-  Future<void> _cacheWindowState() async {
-    if (!_windowReady) return;
+  void _cacheWindowState() {
+    final w = _window;
+    if (w == null) return;
     final s = AppSettings.instance;
     try {
-      s.winMaximized = await windowManager.isMaximized();
-      if (!s.winMaximized) {
-        final b = await windowManager.getBounds();
+      // Minimized (Windows parks it at -32000) or hidden: not a geometry
+      // worth restoring.
+      if (w.isMinimized || !w.isVisible) return;
+      final maximized = w.isMaximized;
+      final b = maximized ? null : w.bounds.toRect();
+      if (b != null && b.isEmpty) return;
+      s.winMaximized = maximized;
+      if (b != null) {
         s.winX = b.left;
         s.winY = b.top;
         s.winW = b.width;
@@ -550,10 +561,34 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _scheduleSessionSave();
   }
 
+  // Native window events (nativeapi). The close request must be cancelled
+  // synchronously, here, before the native side carries the close out;
+  // the async confirm/save sequence then closes for real via _allowClose.
+  void _onWindowEvent(WindowEvent e) {
+    switch (e) {
+      case WindowCloseRequestedEvent(:final request):
+        if (_allowClose) return;
+        request.cancel();
+        _onCloseRequested();
+      case WindowFocusedEvent():
+        _onWindowFocus();
+      case WindowBlurredEvent():
+        _onWindowBlur();
+      // Restored covers both "unmaximized" and "back from minimized";
+      // re-caching is right for either.
+      case WindowResizedEvent() ||
+          WindowMovedEvent() ||
+          WindowMaximizedEvent() ||
+          WindowRestoredEvent():
+        _onWindowChanged();
+      default:
+        break;
+    }
+  }
+
   // Back in the foreground: the classic moment files were edited elsewhere.
   // Sequential await keeps multiple prompts from stacking on top of each other.
-  @override
-  void onWindowFocus() {
+  void _onWindowFocus() {
     for (final c in _controllers.values) {
       c.setWindowFocused(true);
     }
@@ -566,23 +601,15 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     }();
   }
 
-  @override
-  void onWindowResized() => _onWindowChanged();
-  @override
-  void onWindowMoved() => _onWindowChanged();
-  @override
-  void onWindowMaximize() => _onWindowChanged();
-  @override
-  void onWindowUnmaximize() => _onWindowChanged();
-
-  // Whether the final close sequence already ran. Re-entry guard: the real
-  // close below triggers a second WM_CLOSE 'close' event, and a second
-  // _saveSession would then record the (now hidden) window's state — e.g.
-  // clobber winMaximized with false.
+  // Whether the close sequence is running. Re-entry guard: a second close
+  // request (title bar clicked again, Alt+F4) while the confirm dialog or
+  // the save is in flight must not start a second sequence.
   bool _closing = false;
+  // Set right before the final native close so _onWindowEvent lets that
+  // close request through instead of cancelling it.
+  bool _allowClose = false;
 
-  @override
-  void onWindowClose() async {
+  Future<void> _onCloseRequested() async {
     if (_closing) return;
     _closing = true;
     // Unsaved changes: ask BEFORE hiding — the dialog needs the window.
@@ -598,8 +625,10 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     // window already gone, so the user never sees a frozen window. The
     // geometry was cached on the resize/move/maximize events — nothing here
     // queries the now-hidden window.
+    // Events the hide itself fires do not touch the cache: _cacheWindowState
+    // skips a hidden window.
     try {
-      await windowManager.hide();
+      _window?.hide();
     } catch (_) {}
     try {
       await _saveSession().timeout(const Duration(seconds: 3));
@@ -609,12 +638,18 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     try {
       await SingleInstance.current?.close();
     } catch (_) {}
-    // NOT windowManager.destroy(): that is just PostQuitMessage — it skips
-    // DestroyWindow and leaves the window lingering during teardown.
+    final w = _window;
+    if (w == null) return; // headless: nothing to close
+    // A real native close (DestroyWindow on Windows; the runner then quits
+    // as the last window goes), not a bare process exit that would leave the
+    // window lingering during teardown. Fall back to exit only if the
+    // platform cannot close a window.
+    _allowClose = true;
+    bool closed = false;
     try {
-      await windowManager.setPreventClose(false);
+      closed = w.close();
     } catch (_) {}
-    await windowManager.close();
+    if (!closed) exit(0);
   }
 
   Future<void> _saveSession({bool lightStash = false}) async {
@@ -709,9 +744,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     }
     try {
       if (!await dir.exists()) return;
-      final keep = {
-        for (final id in stashes.keys) _untitledStashPath(id),
-      };
+      final keep = {for (final id in stashes.keys) _untitledStashPath(id)};
       await for (final ent in dir.list()) {
         if (ent is! File || keep.contains(ent.path)) continue;
         try {
@@ -881,11 +914,13 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
   // is missing (e.g. after a file drop, where the drag source keeps focus).
   Future<void> _bringToFront() async {
     try {
-      if (await windowManager.isMinimized()) await windowManager.restore();
-      await windowManager.show();
-      await windowManager.setAlwaysOnTop(true);
-      await windowManager.setAlwaysOnTop(false);
-      await windowManager.focus();
+      final w = _window;
+      if (w == null) return;
+      if (w.isMinimized) w.restore();
+      w.show();
+      w.isAlwaysOnTop = true;
+      w.isAlwaysOnTop = false;
+      w.focus();
     } catch (_) {}
   }
 
@@ -933,9 +968,10 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     return DockingItem(
       id: id,
       // The visible title is rendered by [leading] (so it can carry a
-      // full-path tooltip and a right-click menu — TabData.text can't);
-      // name stays empty or the tab would show the title twice.
-      name: '',
+      // full-path tooltip and a right-click menu); [name] exists only for
+      // the tabbed_view overflow menu and stays invisible in the strip
+      // (see [_tabStripTheme]).
+      name: _tabDataName(untitled ? null : f?.path),
       leading: (context, status) =>
           _tabTitle(context, id, untitled ? null : f?.path),
       keepAlive: true,
@@ -971,21 +1007,9 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
   void _newUntitledPane() {
     final id = _nextId++;
     final item = _buildPaneItem(id, null);
-    if (_layout.root == null) {
-      _layout.root = item;
-    } else {
-      final target = _firstItem(_layout.root!);
-      final parent = target?.parent;
-      if (parent is DockingTabs) {
-        _layout.addItemOn(
-          newItem: item,
-          targetArea: parent,
-          dropIndex: parent.childrenCount,
-        );
-      } else if (target != null) {
-        _layout.addItemOn(newItem: item, targetArea: target, dropIndex: 1);
-      }
-    }
+    // Land in the FOCUSED tab group (a right-hand split gets its new file),
+    // not the first group found by layout traversal.
+    _addItemNearActive(item);
     _selectItem(id);
   }
 
@@ -1001,6 +1025,13 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     final c = _active;
     if (c == null || !c.hasDoc) return;
     showPrintDialog(context, c);
+  }
+
+  // ── export highlighted HTML (File → Export as HTML...) ─────
+  void _openExportHtmlDialog() {
+    final c = _active;
+    if (c == null || !c.hasDoc) return;
+    showExportHtmlDialog(context, c);
   }
 
   // ── auto save (Settings → Advanced...) ─────────────────────
@@ -1026,8 +1057,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     }
   }
 
-  @override
-  void onWindowBlur() {
+  void _onWindowBlur() {
     _menuKeys.reset(); // Alt+Tab: the Alt release never reaches us
     for (final c in _controllers.values) {
       c.setWindowFocused(false);
@@ -1247,11 +1277,12 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
       mergeWithoutBase: true,
       extraJson: () => _deletedMenus.isEmpty
           ? const {}
-          : {'deleted': [for (final m in _deletedMenus) m.toJson()]},
+          : {
+              'deleted': [for (final m in _deletedMenus) m.toJson()],
+            },
     );
     if (mounted) setState(() => _menus = menus);
   }
-
 
   // Load the toolbar definition (settings/toolbar.json, falling back to the
   // bundled default) and merge it with the newer default.
@@ -1410,9 +1441,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
       // and Tools → Script Updates keeps the affordance around; this line is only to
       // make them aware it is there.
       if (scriptsWithNewVersion.isNotEmpty)
-        l10n.trf('scripts_updates_toast', [
-          '${scriptsWithNewVersion.length}',
-        ]),
+        l10n.trf('scripts_updates_toast', ['${scriptsWithNewVersion.length}']),
     ];
     _mergeAdded.clear();
     if (lines.isEmpty) return;
@@ -1441,7 +1470,9 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     try {
       final f = File(settingsPath(rel));
       if (await f.exists()) {
-        final bak = File(settingsPath(_baseName(rel).replaceFirst('.base.', '.premerge.')));
+        final bak = File(
+          settingsPath(_baseName(rel).replaceFirst('.base.', '.premerge.')),
+        );
         if (!await bak.exists()) await f.copy(bak.path);
       }
       await f.parent.create(recursive: true);
@@ -1571,7 +1602,8 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
       for (var i = 0; i < tabs.childrenCount; i++) {
         if (identical(tabs.childAt(i), item)) {
           tabs.selectedIndex = i;
-          _layout.rebuild(); // notify → Docking repaints and switches to that tab
+          _layout
+              .rebuild(); // notify → Docking repaints and switches to that tab
           break;
         }
       }
@@ -1609,6 +1641,10 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     final canon = _canonical(path);
     if (_paths[id] == canon) return;
     _paths[id] = canon;
+    // Keep the overflow-menu label in step with Save As renames (the strip
+    // title reads the controller live; [name] is fixed at item build).
+    final item = _layout.findDockingItem(id);
+    if (item != null) item.name = _tabDataName(path);
     _touchRecent(path); // Save As = a fresh file identity worth remembering
     _layout.rebuild(); // repaint the tab strip with the new title
   }
@@ -1634,6 +1670,10 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     } else if (c?.readOnly ?? false) {
       name = '$name 🔒';
     }
+    // The file was deleted by another program; saving re-creates it.
+    if (c?.fileMissing ?? false) {
+      name = name + l10n.tr('tab_missing_suffix');
+    }
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onSecondaryTapUp: (d) => _showTabContextMenu(id, path, d.globalPosition),
@@ -1642,9 +1682,67 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
         waitDuration: const Duration(milliseconds: 600),
         child: Text(
           name,
-          style: TabbedViewTheme.of(context).tab.textStyle,
+          style: _stripTitleStyle,
           overflow: TextOverflow.ellipsis,
         ),
+      ),
+    );
+  }
+
+  // TabData.text (docking copies it from DockingItem.name) is the only
+  // string the tabbed_view overflow ("hidden tabs") menu can list, so panes
+  // carry a plain name even though the visible title is self-painted through
+  // `leading`. [_tabStripTheme] renders that text invisible in the strip
+  // (fontSize 0 survives — the package overrides only the colour) so the
+  // title still appears exactly once, while the overflow menu gets real
+  // entries. Classic defaults keep today's strip look unchanged.
+  static final TextStyle? _stripTitleStyle =
+      TabbedViewThemeData.classic().tab.textStyle;
+  late final TabbedViewThemeData _tabStripTheme = TabbedViewThemeData.classic()
+    ..tab.textStyle = (_stripTitleStyle ?? const TextStyle(fontSize: 13))
+        .copyWith(fontSize: 0)
+    // Same down-triangle look as the package's drawn default, but a
+    // real Icon (findable, consistent with the other Material icons).
+    ..tabsArea.menuIcon = IconProvider.data(Icons.arrow_drop_down);
+
+  String _tabDataName(String? path) => path == null
+      // Context-free (panes can be built during initState, before the
+      // Localizations scope is reachable); stale only for untitled panes
+      // across a mid-session language switch (invisible in the strip).
+      ? AppLocalizations.t('common_untitled')
+      : path.split(Platform.pathSeparator).last;
+
+  String _diffTabDataName(String a, String b, {String? base}) {
+    String n(String p) => p.split(Platform.pathSeparator).last;
+    return base == null ? '${n(a)} ↔ ${n(b)}' : '⑂ ${n(a)} ↔ ${n(b)}';
+  }
+
+  // One row of the tab-switcher popup: active check, file name with the same
+  // unsaved/lock markers as the tab strip, full path as tooltip.
+  Widget _tabSwitcherRow(int id) {
+    final c = _controllers[id];
+    final path = c?.path ?? _paths[id];
+    final l10n = AppLocalizations.of(context);
+    var name = path == null
+        ? l10n.tr('common_untitled')
+        : path.split(Platform.pathSeparator).last;
+    if (c?.modified ?? false) name = '$name ●';
+    if (c?.tail ?? false) {
+      name = '$name ⇣';
+    } else if (c?.readOnly ?? false) {
+      name = '$name 🔒';
+    }
+    return Tooltip(
+      message: path ?? name,
+      waitDuration: const Duration(milliseconds: 600),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 20,
+            child: id == _activeId ? const Icon(Icons.check, size: 16) : null,
+          ),
+          Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
+        ],
       ),
     );
   }
@@ -1762,7 +1860,9 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _touchRecent(path);
     for (final entry in _paths.entries) {
       if (entry.value == canon) {
-        _selectItem(entry.key); // already open → jump to that tab, do not open twice
+        _selectItem(
+          entry.key,
+        ); // already open → jump to that tab, do not open twice
         return;
       }
     }
@@ -1834,7 +1934,8 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
       } else if (target != null) {
         _layout.addItemOn(newItem: item, targetArea: target, dropIndex: 1);
       } else {
-        _layout.root = item; // should be unreachable (root non-null but item not found)
+        _layout.root =
+            item; // should be unreachable (root non-null but item not found)
       }
     }
     // The foreground pane is a "pristine untitled document" → the newly opened
@@ -1845,10 +1946,12 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
   }
 
   // Recursively find the first DockingItem in the layout.
-  // ctrl+shift+w / File → Exit: through onWindowClose → unsaved-changes
-  // confirm → final session save → destroy.
+  // ctrl+shift+w / File → Exit: the same sequence as the title bar's close
+  // (unsaved-changes confirm → final session save → native close), started
+  // directly rather than through a native close request. No-op headless.
   void _closeWindow() {
-    windowManager.close().catchError((_) {});
+    if (_window == null) return;
+    _onCloseRequested();
   }
 
   // ctrl+shift+n：spawn a second process with --new-window — it skips the
@@ -1889,6 +1992,19 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     }
 
     walk(_menus, '');
+    // The Encoding menu is runtime-built (the walk skips dynamic menus), so
+    // its command items — the Chinese conversion submenu — are appended
+    // from the same source the menu itself renders from.
+    final zhPath =
+        '${l10n.tr('menu_encoding')} › ${l10n.tr('menu_zh_convert')}';
+    for (final (labelKey, action) in zhMenuItems) {
+      final live = _shortcutFor(action);
+      entries.add((
+        '$zhPath › ${l10n.tr(labelKey)}',
+        action,
+        live == null || live.isEmpty ? null : live,
+      ));
+    }
     final scrollCtl = ScrollController();
     const rowH = 32.0, listH = 360.0;
     final action = await showDialog<String>(
@@ -2425,6 +2541,8 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
         _active?.toggleRtlLayout();
       case 'file.print':
         _openPrintDialog();
+      case 'file.exportHtml':
+        _openExportHtmlDialog();
       case 'run.prompt':
         _runPrompt();
       case 'run.manage':
@@ -2467,6 +2585,12 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
           'edit.removeEmptyLines' ||
           'edit.trimTrailing' ||
           'edit.reverseLines' ||
+          'edit.zhToSimplified' ||
+          'edit.zhToTraditional' ||
+          'edit.zhToTraditionalHk' ||
+          'edit.zhHkToSimplified' ||
+          'edit.zhToSimplifiedTerms' ||
+          'edit.zhToTraditionalTerms' ||
           'cursor.addAbove' ||
           'cursor.addBelow' ||
           'cursor.selectAllOccurrences' ||
@@ -2477,7 +2601,9 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
           'fold.all' ||
           'fold.unfoldAll' ||
           'edit.complete':
-        _active?.runCommand(action); // plain editor commands (Edit → Lines / Multi-cursor)
+        _active?.runCommand(
+          action,
+        ); // plain editor commands (Edit → Lines / Multi-cursor)
       case 'newline.crlf':
         _active?.convertNewline('\r\n');
       case 'newline.lf':
@@ -2648,9 +2774,8 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
   List<Widget> _languageItems() {
     final l10n = AppLocalizations.of(context);
     final current = AppSettings.instance.locale;
-    Widget check(bool on) => on
-        ? const Icon(Icons.check, size: 18)
-        : const SizedBox(width: 18);
+    Widget check(bool on) =>
+        on ? const Icon(Icons.check, size: 18) : const SizedBox(width: 18);
     return [
       MenuItemButton(
         leadingIcon: check(current.isEmpty),
@@ -3121,7 +3246,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _diffPanes[id] = (left, right);
     final item = DockingItem(
       id: id,
-      name: '',
+      name: _diffTabDataName(left, right),
       leading: (context, status) => _diffTabTitle(context, id, left, right),
       keepAlive: true,
       widget: DiffView(
@@ -3139,7 +3264,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _diffPanes[id] = (left, right);
     final item = DockingItem(
       id: id,
-      name: '',
+      name: _diffTabDataName(left, right, base: base),
       leading: (context, status) =>
           _diffTabTitle(context, id, left, right, base: base),
       keepAlive: true,
@@ -3225,7 +3350,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
           base == null
               ? '${name(a)} ↔ ${name(b)}'
               : '⑂ ${name(a)} ↔ ${name(b)}',
-          style: TabbedViewTheme.of(context).tab.textStyle,
+          style: _stripTitleStyle,
           overflow: TextOverflow.ellipsis,
         ),
       ),
@@ -3962,6 +4087,24 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
         ],
         child: Text(l10n.tr('enc_convert_save')),
       ),
+      // Chinese conversion sits at the bottom of Encoding in its own
+      // submenu (it is a text-content transform, like the codec groups
+      // above): the whole block comes from zh_convert.dart's zhMenuItems so
+      // this menu and the command-palette supplement share one source. Hex/
+      // column mode and other guards live inside transformLines.
+      const Divider(height: 8),
+      SubmenuButton(
+        menuChildren: [
+          for (final (i, e) in zhMenuItems.indexed) ...[
+            if (i == zhTermsGroupStart) const Divider(height: 8),
+            MenuItemButton(
+              onPressed: active == null ? null : () => active.runCommand(e.$2),
+              child: Text(l10n.tr(e.$1)),
+            ),
+          ],
+        ],
+        child: Text(l10n.tr('menu_zh_convert')),
+      ),
     ];
   }
 
@@ -4064,8 +4207,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
                           onPressed: () async {
                             await _resolveScriptUpdate(f, adopt: true);
                             setSt(() {});
-                            if (scriptsWithNewVersion.isEmpty &&
-                                ctx.mounted) {
+                            if (scriptsWithNewVersion.isEmpty && ctx.mounted) {
                               Navigator.pop(ctx);
                             }
                           },
@@ -4075,8 +4217,7 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
                           onPressed: () async {
                             await _resolveScriptUpdate(f, adopt: false);
                             setSt(() {});
-                            if (scriptsWithNewVersion.isEmpty &&
-                                ctx.mounted) {
+                            if (scriptsWithNewVersion.isEmpty && ctx.mounted) {
                               Navigator.pop(ctx);
                             }
                           },
@@ -4173,7 +4314,12 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
     _autoSaveTimer?.cancel();
     _macro.removeListener(_onMacroChanged);
     UserKeymap.instance.removeListener(_onUserKeymapChanged);
-    windowManager.removeListener(this);
+    final windowListenerId = _windowListenerId;
+    if (windowListenerId != null) {
+      try {
+        _window?.removeListener(windowListenerId);
+      } catch (_) {}
+    }
     _layout.removeListener(_scheduleSessionSave);
     for (final c in _controllers.values) {
       c.removeListener(_onEditorChanged);
@@ -4202,27 +4348,67 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
         title: Row(
           children: [
             if (_menus.isNotEmpty)
-              JsonMenuBar(
-                menus: _menus,
-                onAction: _onMenuAction,
-                topLevelColor: _barFg, // match the AppBar foreground (white text is wrong on the light theme)
-                isChecked: _menuChecked,
-                // Syntax/encoding are dynamic placeholder nodes in the JSON;
-                // their contents are generated here.
-                dynamicChildren: _dynamicMenuChildren,
-                shortcutOverride: _shortcutFor,
-                firstMenuController: _menuBarCtl,
-                firstMenuFocusNode: _menuBarFocus,
+              Expanded(
+                // A narrow window can't fit every menu title: scale the row
+                // down (BoxFit.scaleDown never enlarges, so wide windows are
+                // untouched) instead of overflowing the Row. Transforms are
+                // hit-test aware, so the menus stay clickable.
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: JsonMenuBar(
+                    menus: _menus,
+                    onAction: _onMenuAction,
+                    topLevelColor:
+                        _barFg, // match the AppBar foreground (white text is wrong on the light theme)
+                    isChecked: _menuChecked,
+                    // Syntax/encoding are dynamic placeholder nodes in the JSON;
+                    // their contents are generated here.
+                    dynamicChildren: _dynamicMenuChildren,
+                    shortcutOverride: _shortcutFor,
+                    firstMenuController: _menuBarCtl,
+                    firstMenuFocusNode: _menuBarFocus,
+                  ),
+                ),
               ),
             // No file name here: the tab already shows it (with the ● and
             // saving markers).
-            const Spacer(),
           ],
         ),
         // Donate entry (top-right). Hidden once the user says they donated
         // (honor system, persisted); Help → the donate item stays as the way
         // back in.
         actions: [
+          // Tab jump controls: the tab strip is painted inside the docking
+          // package (no hook to add buttons there), so the open-file list and
+          // the prev/next arrows live at the end of the AppBar. They invoke
+          // the same paths as alt+1..9 and ctrl+tab, and selecting an entry
+          // brings that tab into view.
+          if (_allItems().length > 1) ...[
+            PopupMenuButton<int>(
+              tooltip: AppLocalizations.of(context).tr('tab_switcher_tooltip'),
+              icon: const Icon(Icons.view_headline_outlined),
+              onSelected: _selectItem,
+              itemBuilder: (menuCtx) => [
+                for (final it in _allItems())
+                  PopupMenuItem<int>(
+                    height: AppSettings.instance.menuRowHeight,
+                    value: it.id as int,
+                    child: _tabSwitcherRow(it.id as int),
+                  ),
+              ],
+            ),
+            IconButton(
+              tooltip: AppLocalizations.of(context).tr('tab_prev_tooltip'),
+              icon: const Icon(Icons.chevron_left),
+              onPressed: () => _cycleTab(-1),
+            ),
+            IconButton(
+              tooltip: AppLocalizations.of(context).tr('tab_next_tooltip'),
+              icon: const Icon(Icons.chevron_right),
+              onPressed: () => _cycleTab(1),
+            ),
+          ],
           // Macro recording indicator; click = stop recording.
           if (_macro.recording)
             TextButton.icon(
@@ -4288,19 +4474,27 @@ class _LargeFileEditorPageState extends State<LargeFileEditorPage>
                       fit: StackFit.expand,
                       children: [
                         if (_layout.root != null)
-                          Docking(
-                            layout: _layout,
-                            onItemSelection: (item) {
-                              final id = item.id as int;
-                              _setActive(id);
-                              // Clicking a tab should leave the caret ready
-                              // to type: focus once the pane is on stage.
-                              WidgetsBinding.instance.addPostFrameCallback(
-                                (_) => _controllers[id]?.focusEditor(),
-                              );
-                            },
-                            itemCloseInterceptor: _itemCloseInterceptor,
-                            onItemClose: _onItemClose,
+                          // Theme only to render the overflow-menu tab names
+                          // invisibly in the strip (see _tabStripTheme);
+                          // classic() equals the fallback the strip uses
+                          // today, so the look is unchanged.
+                          TabbedViewTheme(
+                            data: _tabStripTheme,
+                            child: Docking(
+                              layout: _layout,
+                              onItemSelection: (item) {
+                                final id = item.id as int;
+                                _setActive(id);
+                                // Clicking a tab should leave the caret
+                                // ready to type: focus once the pane is on
+                                // stage.
+                                WidgetsBinding.instance.addPostFrameCallback(
+                                  (_) => _controllers[id]?.focusEditor(),
+                                );
+                              },
+                              itemCloseInterceptor: _itemCloseInterceptor,
+                              onItemClose: _onItemClose,
+                            ),
                           ),
                         if (_dragHover)
                           IgnorePointer(
