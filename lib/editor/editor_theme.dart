@@ -125,22 +125,51 @@ List<int> measuredWrapBoundaries(
   // lands on the tab itself.
   final ex = expandTabs(line, AppSettings.instance.tabSize);
   final shown = ex.display;
-  final para = buildMonoParagraph(
-    [(shown, editorFg)],
-    maxWidth: width,
-    singleLine: false,
-    zoom: zoom,
-  );
   final out = <int>[0];
-  var pos = 0;
-  while (pos < shown.length) {
-    final r = para.getLineBoundary(ui.TextPosition(offset: pos));
-    final end = r.end > pos ? r.end : shown.length;
-    if (end >= shown.length) break;
-    final cut = charForDisplay(ex.map, end);
-    if (cut <= out.last) break; // no progress in line indices → stop
-    out.add(cut);
-    pos = end;
+  // Finding a row's end is linear in the number of rows laid out, so one
+  // paragraph for the whole text would be quadratic. Lay out a stretch at a
+  // time and keep all but its last two rows: more text can still change those
+  // (a word cut off by the stretch may turn out too long for one row, and is
+  // then broken in place instead of moving to the next row).
+  // The stretch is sized in rows (about 64), so narrow panes stay cheap too.
+  final cw = editorCharWidthAt(zoom);
+  var step = cw > 0 ? (width / cw).ceil() * 64 : 4096;
+  if (step < 256) step = 256;
+  var base = 0;
+  while (base < shown.length) {
+    var stop = base + step;
+    if (stop >= shown.length) {
+      stop = shown.length;
+    } else if (shown.codeUnitAt(stop) & 0xFC00 == 0xDC00) {
+      stop++; // keep a surrogate pair together
+    }
+    final part = shown.substring(base, stop);
+    final para = buildMonoParagraph(
+      [(part, editorFg)],
+      maxWidth: width,
+      singleLine: false,
+      zoom: zoom,
+    );
+    final last = stop >= shown.length;
+    final ends = <int>[]; // row ends in this stretch
+    var pos = 0;
+    while (true) {
+      final r = para.getLineBoundary(ui.TextPosition(offset: pos));
+      if (r.end <= pos || r.end >= part.length) break;
+      ends.add(pos = r.end);
+    }
+    para.dispose();
+    if (!last && ends.isNotEmpty) ends.removeLast();
+    for (final e in ends) {
+      final cut = charForDisplay(ex.map, base + e);
+      if (cut > out.last) out.add(cut); // else: inside a tab's spaces
+    }
+    if (last) break;
+    if (ends.isEmpty) {
+      step *= 2; // too few rows to keep any: narrow glyphs
+    } else {
+      base += ends.last;
+    }
   }
   out.add(line.length);
   return out;

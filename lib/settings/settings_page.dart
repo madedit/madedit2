@@ -162,6 +162,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         onSaved: (v) => _draft.autoIndexMaxMB = v,
                       ),
                       _intField(
+                        label: _l10n.tr('set_long_line'),
+                        help: _l10n.tr('set_long_line_help'),
+                        value: _draft.longLineLimit,
+                        min: AppSettings.longLineLimitMin,
+                        max: AppSettings.longLineLimitMax,
+                        onSaved: (v) => _draft.longLineLimit = v,
+                      ),
+                      _intField(
                         label: _l10n.tr('set_enc_sample'),
                         help: _l10n.tr('set_enc_sample_help'),
                         value: _draft.encodingSampleKB,

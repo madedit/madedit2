@@ -289,6 +289,12 @@ class AppSettings {
   /// Files at or below this size get their line index built automatically on open.
   int autoIndexMaxMB = 64;
 
+  /// Lines longer than this many characters are always broken into rows of at
+  /// most this length, even with soft wrap off: laying out, measuring and
+  /// highlighting a huge line as a whole would block the UI.
+  int longLineLimit = 10000;
+  static const int longLineLimitMin = 1000, longLineLimitMax = 100000;
+
   /// Largest range (selection, or the whole file) a user script's
   /// whole-text contract (`transformText`) may be given; above it the run is
   /// refused (the line contract streams and has no such cap). Bounds the
@@ -715,6 +721,7 @@ class AppSettings {
     wholeFileHlDebounceMs = o.wholeFileHlDebounceMs;
     scriptWholeFileMaxMB = o.scriptWholeFileMaxMB;
     autoIndexMaxMB = o.autoIndexMaxMB;
+    longLineLimit = o.longLineLimit;
     encodingSampleKB = o.encodingSampleKB;
     fontFamily = o.fontFamily;
     fontSize = o.fontSize;
@@ -845,6 +852,7 @@ class AppSettings {
       'wholeFileHighlightMaxMB': wholeFileHlMaxMB,
       'wholeFileHighlightDebounceMs': wholeFileHlDebounceMs,
       'autoIndexMaxMB': autoIndexMaxMB,
+      'longLineLimit': longLineLimit,
       'scriptWholeFileMaxMB': scriptWholeFileMaxMB,
       'encodingSampleKB': encodingSampleKB,
     },
@@ -936,6 +944,12 @@ class AppSettings {
       10000,
     );
     autoIndexMaxMB = _int(perf['autoIndexMaxMB'], d.autoIndexMaxMB, 0, 1 << 20);
+    longLineLimit = _int(
+      perf['longLineLimit'],
+      d.longLineLimit,
+      longLineLimitMin,
+      longLineLimitMax,
+    );
     scriptWholeFileMaxMB = _int(
       perf['scriptWholeFileMaxMB'],
       d.scriptWholeFileMaxMB,

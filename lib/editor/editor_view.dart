@@ -26,6 +26,7 @@ import 'select_expand.dart';
 import 'outline.dart';
 import 'word_index.dart';
 import 'editor_theme.dart';
+import 'line_pieces.dart';
 import 'encoding/codecs.dart';
 import 'encoding/detector.dart';
 import 'bidi.dart';
@@ -950,6 +951,10 @@ class _EditorViewState extends State<EditorView>
   // the visible window are window-parsed and the rest are sliced from the cache via the dirty
   // range's line delta.
   List<List<HlSpan>>? _fullHl;
+
+  // Code unit → byte maps of the overlong lines in _fullHl (by line index), to
+  // find which spans belong to a piece. A line without one is parsed by piece.
+  Map<int, Uint32List> _fullHlMaps = {};
   int _fullHlRev =
       0; // bumped when _fullHl or the dirty range changes → window spans recompute
   int _hlFullRevSeen = -1;
@@ -983,6 +988,8 @@ class _EditorViewState extends State<EditorView>
   void _invalidateFullHl() {
     _clearFolds(); // the regions belonged to the old tree
     _fullHl = null;
+    _fullHlMaps = {};
+    _pieceHl.clear();
     _fullHlRev++;
     _fullHlEpoch++;
     _hlSession?.close();
@@ -1133,6 +1140,7 @@ class _EditorViewState extends State<EditorView>
       session = null; // now owned by the state
       setState(() {
         _fullHl = spans;
+        _fullHlMaps = _longLineMaps(win, 0);
         _fullHlRev++;
       });
       _scheduleFoldRefresh();
@@ -1145,12 +1153,25 @@ class _EditorViewState extends State<EditorView>
     }
   }
 
+  Map<int, Uint32List> _longLineMaps(DocWindow w, int firstLine) => {
+    for (var i = 0; i < w.lines.length; i++)
+      if (w.lines[i].length > _longLineLimit) firstLine + i: w.maps[i],
+  };
+
   // Lines [a, b) of the document as decoded text; null when the document has fewer lines.
-  Future<List<String>?> _readLines(Document d, int a, int b) async {
+  // [maps] receives the maps of the overlong ones.
+  Future<List<String>?> _readLines(
+    Document d,
+    int a,
+    int b, [
+    Map<int, Uint32List>? maps,
+  ]) async {
     if (a >= b) return const [];
     final off = await d.byteOffsetOfLine(a);
     final win = await d.readWindow(off, b - a, startLine: a);
-    return win.lines.length == b - a ? win.lines : null;
+    if (win.lines.length != b - a) return null;
+    maps?.addAll(_longLineMaps(win, a));
+    return win.lines;
   }
 
   // Send the dirty lines to the session and splice the returned spans into _fullHl.
@@ -1175,7 +1196,8 @@ class _EditorViewState extends State<EditorView>
     final sw = Stopwatch()..start();
     try {
       final serial = _editSerial;
-      final lines = await _readLines(d, s, e);
+      final maps = <int, Uint32List>{}; // of the lines sent
+      final lines = await _readLines(d, s, e, maps);
       if (!mounted || epoch != _fullHlEpoch) return;
       if (lines == null || serial != _editSerial) {
         _hlMarkAllDirty(); // edited mid-read: cannot trust the snapshot
@@ -1204,6 +1226,14 @@ class _EditorViewState extends State<EditorView>
         ...full.sublist(yOld),
       ];
       _fullHl = next;
+      _fullHlMaps = {
+        for (final m in _fullHlMaps.entries)
+          if (m.key < s)
+            m.key: m.value
+          else if (m.key >= oldEnd)
+            m.key + delta: m.value,
+        ...maps,
+      };
       _hlSyncedLines = sentLines;
       _fullHlRev++;
       _scheduleFoldRefresh();
@@ -1253,24 +1283,93 @@ class _EditorViewState extends State<EditorView>
     final w = _window;
     if (w == null) return null;
     final full = _fullHl;
-    if (full != null && w.startLine >= 0 && _hlDirtyBytes.isEmpty) {
-      List<List<HlSpan>>?
-      parsed; // window-parse, computed only if a visible line is dirty
-      final out = <List<HlSpan>>[];
-      for (var i = 0; i < w.lines.length; i++) {
+    final sliceFull =
+        full != null && w.startLine >= 0 && _hlDirtyBytes.isEmpty;
+    List<List<HlSpan>>? parsed; // window-parse, computed only if needed
+    final out = <List<HlSpan>>[];
+    for (var i = 0; i < w.lines.length; i++) {
+      final part = w.partAt(i);
+      if (sliceFull) {
         // Folded windows skip lines: ask the window for the absolute number.
         final abs = w.lineNumberAt(i);
         final k = abs < 0 ? -1 : _syncedIndexOf(abs);
-        if (k < 0) {
-          parsed ??= _hl.highlight(w.lines);
-          out.add(i < parsed.length ? parsed[i] : const <HlSpan>[]);
-        } else {
-          out.add(k < full.length ? full[k] : const <HlSpan>[]);
+        if (k >= 0) {
+          final spans = k < full.length ? full[k] : const <HlSpan>[];
+          if (part == null) {
+            out.add(spans);
+            continue;
+          }
+          // Where the entry starts within its line, in code units.
+          final map = _fullHlMaps[k];
+          final at = part.pieceStart == part.lineStart
+              ? part.lead.length
+              : (map == null
+                    ? -1
+                    : unitForByte(map, w.offsets[i] - part.lineStart));
+          if (at >= 0) {
+            out.add(sliceSpans(spans, at, at + w.lines[i].length));
+            continue;
+          }
         }
       }
-      return out;
+      if (part != null && _isCut(part)) {
+        out.add(_pieceSpans(part, w.lines[i]));
+        continue;
+      }
+      parsed ??= _parseWindow(w);
+      final spans = i < parsed.length ? parsed[i] : const <HlSpan>[];
+      final lead = part?.lead.length ?? 0;
+      out.add(
+        lead == 0 ? spans : sliceSpans(spans, lead, lead + w.lines[i].length),
+      );
     }
-    return _hl.highlight(w.lines);
+    return out;
+  }
+
+  // A piece of an overlong line, as opposed to a normal line the window
+  // merely starts in the middle of.
+  static bool _isCut(LinePart p) => p.pieceStart != p.lineStart || p.endsMid;
+
+  // Window-parse of the complete lines; pieces of overlong lines are left
+  // blank here (see [_pieceSpans]).
+  List<List<HlSpan>> _parseWindow(DocWindow w) => _hl.highlight(
+    w.parts == null
+        ? w.lines
+        : [
+            for (var i = 0; i < w.lines.length; i++)
+              switch (w.partAt(i)) {
+                null => w.lines[i],
+                final p when _isCut(p) => '',
+                final p => p.lead + w.lines[i],
+              },
+          ],
+  );
+
+  // Spans of already parsed pieces of overlong lines, by piece offset, so
+  // scrolling within a piece does not parse it again.
+  final Map<int, (Highlighter, String, List<HlSpan>)> _pieceHl = {};
+
+  // Highlight one piece on its own. What precedes it is not known in full, so
+  // the colors are a best guess: a bit of context is parsed along, starting
+  // at a spot that is unlikely to be inside a string.
+  List<HlSpan> _pieceSpans(LinePart part, String text) {
+    if (_hl is NoHighlighter) return const [];
+    final piece = part.lead + text;
+    var hit = _pieceHl.remove(part.pieceStart);
+    if (hit == null || !identical(hit.$1, _hl) || hit.$2 != piece) {
+      final ctx = part.context.substring(safeHighlightStart(part.context));
+      final got = _hl.highlight([ctx + piece]);
+      final spans = got.isEmpty
+          ? const <HlSpan>[]
+          : sliceSpans(got[0], ctx.length, ctx.length + piece.length);
+      hit = (_hl, piece, spans);
+    }
+    // Nothing found may just mean the grammar is still loading: ask again.
+    if (hit.$3.isNotEmpty) {
+      _pieceHl[part.pieceStart] = hit;
+      if (_pieceHl.length > 128) _pieceHl.remove(_pieceHl.keys.first);
+    }
+    return sliceSpans(hit.$3, part.lead.length, piece.length);
   }
 
   // Pick a highlighter by extension: ① an installed WASM grammar plugin first → ② statically
@@ -1350,7 +1449,7 @@ class _EditorViewState extends State<EditorView>
       _anchorOffset -= _anchorOffset % hexBytesPerRow;
       await _reloadHex();
     } else {
-      final ls = await doc.lineStartOf(_anchorOffset);
+      final ls = await _anchorFor(_anchorOffset);
       final la = await doc.absoluteLineAt(ls);
       _anchorLineExact = la.exact;
       await _setAnchor(ls, la.line);
@@ -1716,14 +1815,12 @@ class _EditorViewState extends State<EditorView>
   @override
   void caretVertical(int dir, int count, bool select) => _enqueueCaret(
     () => _forEachCursor(edit: false, (_) async {
-      final doc = _doc!;
       var off = _caretOffset;
-      final curStart = await doc.lineStartOf(off);
       // The goal column is in **display width** (wide chars count 2) so the
       // caret keeps its visual x while moving; column mode's block edges use
-      // the same coordinate. When wrapping, it is relative to the caret's
-      // visual row, not the logical line.
-      await _setGoalColumn(off, curStart);
+      // the same coordinate. It is relative to the caret's visual row, not
+      // the logical line.
+      await _setGoalColumn(off);
       for (var i = 0; i < count; i++) {
         off = await _verticalOnce(off, dir);
       }
@@ -1732,37 +1829,28 @@ class _EditorViewState extends State<EditorView>
   );
 
   // Remember the caret's display column for vertical moves (no-op when one
-  // is already held). Relative to the visual row when wrapping.
-  Future<void> _setGoalColumn(int off, int curStart) async {
+  // is already held). Relative to the visual row.
+  Future<void> _setGoalColumn(int off) async {
     if (_goalColumn != null) return;
-    final doc = _doc!;
-    if (_wrapping) {
-      final lr = await _lineRows(curStart);
-      if (lr != null) {
-        final (d, cuts) = lr;
-        final ci = d.codeUnitForByte(off - curStart);
-        var k = rowIndexOfChar(cuts, ci);
-        if (_caretAtRowEnd && k > 0 && cuts[k] == ci) k--;
-        _goalColumn = columnForCharIndex(
-          d.text.substring(cuts[k], cuts[k + 1]),
-          ci - cuts[k],
-          tabSize: _tabSize,
-        );
-        return;
-      }
-    }
-    _goalColumn = columnCount(
-      await doc.readRangeString(curStart, off - curStart),
+    _goalColumn = await _columnInRow(off, atRowEnd: _caretAtRowEnd);
+  }
+
+  // Display column of [off] within its visual row.
+  Future<int> _columnInRow(int off, {bool atRowEnd = false}) async {
+    final r = await _rowAt(off, atRowEnd: atRowEnd);
+    final a = r.cuts[r.row];
+    return columnForCharIndex(
+      r.piece.text.substring(a, r.cuts[r.row + 1]),
+      r.unit - a,
       tabSize: _tabSize,
     );
   }
 
   @override
   void caretPage(int dir, bool select) => _enqueueCaret(() async {
-    final doc = _doc!;
     final n = _pageRows;
     var off = _caretOffset;
-    await _setGoalColumn(off, await doc.lineStartOf(off));
+    await _setGoalColumn(off);
     // Scroll the viewport by the same amount so the caret keeps its screen
     // row (like other editors); _ensureCaretVisible corrects the rest near
     // the file's ends.
@@ -1786,43 +1874,30 @@ class _EditorViewState extends State<EditorView>
   void caretLineEdge(int dir, bool select) => _enqueueCaret(
     () => _forEachCursor(edit: false, (_) async {
       final doc = _doc!;
-      final ls = await doc.lineStartOf(_caretOffset);
-      if (_wrapping) {
-        // Wrapped: Home/End go to the visual row's edges; pressed again at a
-        // row edge they go on to the logical line's edge.
-        final lr = await _lineRows(ls);
-        if (lr != null) {
-          final (d, cuts) = lr;
-          final ci = d.codeUnitForByte(_caretOffset - ls);
-          var k = rowIndexOfChar(cuts, ci);
-          if (_caretAtRowEnd && k > 0 && cuts[k] == ci) k--;
-          if (dir < 0) {
-            if (k == 0) {
-              // First row: smart Home (indentation edge ↔ column 0).
-              await _moveCaretTo(await _smartHomeTarget(ls), select);
-              return;
-            }
-            final atRowStart = ci == cuts[k] && !_caretAtRowEnd;
-            final target = atRowStart ? 0 : cuts[k];
-            await _moveCaretTo(ls + d.byteForCodeUnit(target), select);
-          } else {
-            final isLast = k + 2 >= cuts.length;
-            final atRowEnd = ci == cuts[k + 1] && (isLast || _caretAtRowEnd);
-            final target = atRowEnd ? d.text.length : cuts[k + 1];
-            final onCut = target < d.text.length; // a cut, not the line end
-            await _moveCaretTo(
-              ls + d.byteForCodeUnit(target),
-              select,
-              rowEnd: onCut,
-            );
-          }
+      // Home/End go to the visual row's edges; pressed again at a row edge
+      // they go on to the logical line's edge (without wrapping the row is
+      // the line, unless the line is overlong).
+      final r = await _rowAt(_caretOffset, atRowEnd: _caretAtRowEnd);
+      final p = r.piece;
+      if (dir < 0) {
+        if (p.isFirst && r.row == 0) {
+          // First row: smart Home (indentation edge ↔ column 0).
+          await _moveCaretTo(await _smartHomeTarget(p.lineStart), select);
           return;
         }
+        final rowStart = p.start + p.byteOf(r.cuts[r.row]);
+        final atRowStart = _caretOffset == rowStart && !_caretAtRowEnd;
+        await _moveCaretTo(atRowStart ? p.lineStart : rowStart, select);
+      } else {
+        final isLast = p.isLast && r.row + 2 >= r.cuts.length;
+        final rowEnd = p.start + p.byteOf(r.cuts[r.row + 1]);
+        final atRowEnd = _caretOffset == rowEnd && (isLast || _caretAtRowEnd);
+        await _moveCaretTo(
+          atRowEnd ? await doc.lineEndOf(_caretOffset) : rowEnd,
+          select,
+          rowEnd: !atRowEnd && !isLast, // a cut, not the line end
+        );
       }
-      final off = dir < 0
-          ? await _smartHomeTarget(ls)
-          : await doc.lineEndOf(_caretOffset);
-      await _moveCaretTo(off, select);
     }),
   );
 
@@ -2061,7 +2136,7 @@ class _EditorViewState extends State<EditorView>
     if (_columnMode && blk != null && !blk.isEmpty) {
       final got = await _blockLines(blk);
       if (got == null) {
-        _toast(_l10n.trf('toast_sel_too_large_copy', [_blockMaxBytes >> 20]));
+        _blockRefused('toast_sel_too_large_copy');
         return;
       }
       final (lines, starts, _) = got;
@@ -2118,7 +2193,7 @@ class _EditorViewState extends State<EditorView>
     if (_columnMode && blk != null && !blk.isEmpty) {
       final got = await _blockLines(blk);
       if (got == null) {
-        _toast(_l10n.trf('toast_sel_too_large_copy', [_blockMaxBytes >> 20]));
+        _blockRefused('toast_sel_too_large_copy');
         return;
       }
       final (lines, starts, _) = got;
@@ -3370,7 +3445,22 @@ class _EditorViewState extends State<EditorView>
     int count,
     int line,
   ) async {
-    if (_hidden.isEmpty) return doc.readWindow(offset, count, startLine: line);
+    // Wrapping fills the viewport with a fraction of a long line: stop once
+    // there is text for that many full rows (generously, narrow glyphs).
+    final maxChars = _wrapping
+        ? count *
+              (_wrapColumns > 0
+                  ? _wrapColumns.clamp(1, _longLineLimit)
+                  : _windowColumnsGuess * 4)
+        : null;
+    Future<DocWindow> read(int off, int n, int ln, int chars) => doc.readPieces(
+      off,
+      n,
+      cap: _longLineLimit,
+      startLine: ln,
+      maxChars: maxChars == null ? null : maxChars - chars,
+    );
+    if (_hidden.isEmpty) return read(offset, count, line, 0);
     var pos = offset;
     var ln = line;
     final start = _hiddenRangeContaining(pos);
@@ -3382,10 +3472,12 @@ class _EditorViewState extends State<EditorView>
     final offsets = <int>[];
     final maps = <Uint32List>[];
     final nums = <int>[];
+    final parts = <LinePart?>[];
+    var chars = 0;
     var nextOffset = pos;
     var atEof = false;
-    while (lines.length < count) {
-      final w = await doc.readWindow(pos, count - lines.length, startLine: ln);
+    while (lines.length < count && (maxChars == null || chars < maxChars)) {
+      final w = await read(pos, count - lines.length, ln, chars);
       if (w.lines.isEmpty) {
         atEof = w.atEof;
         if (lines.isEmpty) nextOffset = w.nextOffset;
@@ -3403,14 +3495,19 @@ class _EditorViewState extends State<EditorView>
         lines.add(w.lines[i]);
         offsets.add(o);
         maps.add(w.maps[i]);
-        nums.add(ln >= 0 ? ln + i : -1);
+        nums.add(w.lineNumberAt(i));
+        parts.add(w.partAt(i));
+        chars += w.lines[i].length;
       }
       if (skipTo < 0) {
         nextOffset = w.nextOffset;
         atEof = w.atEof;
         if (w.atEof) break;
         pos = w.nextOffset;
-        ln = ln >= 0 ? ln + w.lines.length : -1;
+        if (ln >= 0) {
+          final k = w.lines.length - 1;
+          ln = w.lineNumberAt(k) + ((w.partAt(k)?.endsMid ?? false) ? 0 : 1);
+        }
       } else {
         if (skipTo >= doc.length) {
           atEof = true;
@@ -3429,6 +3526,7 @@ class _EditorViewState extends State<EditorView>
       atEof,
       maps: maps,
       lineNumbers: nums,
+      parts: parts,
     );
   }
 
@@ -3805,12 +3903,22 @@ class _EditorViewState extends State<EditorView>
   // The lines the rectangular selection covers (text + line-start offsets). The whole range
   // is read at once and then sliced, hence a size cap; beyond it null is returned (the caller
   // tells the user) rather than pulling hundreds of MB into memory for one operation.
+  // Overlong lines are refused too: they are shown broken into rows, where a
+  // rectangle has no meaning.
   static const int _blockMaxBytes = 16 << 20;
+  bool _blockLongLine = false; // why the last _blockLines returned null
+
+  void _blockRefused(String tooLargeKey) => _toast(
+    _blockLongLine
+        ? _l10n.trf('toast_block_long_line', [_longLineLimit])
+        : _l10n.trf(tooLargeKey, [_blockMaxBytes >> 20]),
+  );
 
   Future<(List<String>, List<int>, List<Uint32List>)?> _blockLines(
     ColumnBlock b,
   ) async {
     final doc = _doc!;
+    _blockLongLine = false;
     final end = await doc.lineEndOf(b.bottomLine);
     final len = end - b.topLine;
     if (len < 0 || len > _blockMaxBytes) return null;
@@ -3825,6 +3933,10 @@ class _EditorViewState extends State<EditorView>
       var contentEnd = nl < 0 ? text.length : nl;
       if (contentEnd > pos && text.codeUnitAt(contentEnd - 1) == 13) {
         contentEnd--; // CRLF: \r is not content
+      }
+      if (contentEnd - pos > _longLineLimit) {
+        _blockLongLine = true;
+        return null;
       }
       lines.add(text.substring(pos, contentEnd));
       final lineByteStart = d.byteForCodeUnit(pos);
@@ -3842,107 +3954,79 @@ class _EditorViewState extends State<EditorView>
     return (lines, starts, maps);
   }
 
-  // Move one line up/down, keeping the _goalColumn target column.
-  // A logical line's decoded content (no newline) plus its wrap cuts; null
-  // when the line is too long to read whole (caller falls back to logical
-  // lines).
-  Future<(DecodedText, List<int>)?> _lineRows(int ls) async {
+  // The piece of a line holding [off] (the whole line unless it is overlong),
+  // the wrap cuts inside it, the row and the code unit [off] is on. This is
+  // what caret and scroll movement use, so none of them reads a huge line
+  // whole. [atRowEnd]: an offset on a cut belongs to the row before it.
+  Future<({LinePiece piece, List<int> cuts, int row, int unit})> _rowAt(
+    int off, {
+    bool atRowEnd = false,
+  }) async {
     final doc = _doc!;
-    final le = await doc.lineEndOf(ls);
-    if (le - ls > _wrapBackScanCap) return null;
-    final d = await doc.readRangeDecoded(ls, le - ls);
-    return (d, _boundariesOf(d.text));
+    var p = await doc.pieceAt(off, _longLineLimit);
+    if (atRowEnd && off == p.start && !p.isFirst) {
+      p = await doc.pieceAt(off - 1, _longLineLimit);
+    }
+    final cuts = _boundariesOf(p.text);
+    final unit = p.unitOf(off - p.start);
+    var k = rowIndexOfChar(cuts, unit);
+    if (atRowEnd && k > 0 && cuts[k] == unit) k--;
+    return (piece: p, cuts: cuts, row: k, unit: unit);
   }
 
-  // One vertical step by **visual row** when wrapping: the caret moves to the
-  // neighbouring row of the same line, or the first/last row of the next/
-  // previous line. Null = fall back to logical-line movement (oversized line).
-  Future<int?> _verticalOnceWrapped(int off, int dir) async {
-    final doc = _doc!;
-    final ls = await doc.lineStartOf(off);
-    final cur = await _lineRows(ls);
-    if (cur == null) return null;
-    final (d, cuts) = cur;
-    final ci = d.codeUnitForByte(off - ls);
-    var k = rowIndexOfChar(cuts, ci);
-    // End's row-end affinity only applies to the real caret, not to an
-    // intermediate step of a multi-row move.
-    if (_caretAtRowEnd && off == _caretOffset && k > 0 && cuts[k] == ci) k--;
-    final goal = _goalColumn ?? 0;
-    if (dir > 0) {
-      if (k + 2 < cuts.length) {
-        return ls +
-            d.byteForCodeUnit(
-              charInRowForColumn(d.text, cuts, k + 1, goal, tabSize: _tabSize),
-            );
-      }
-      var ns = await doc.nextLineStart(off);
-      if (ns < 0) return off; // last line
-      ns = await _skipHiddenLine(ns, 1);
-      if (_eofHidden(ns)) return off; // tail folded away
-      final nx = await _lineRows(ns);
-      if (nx == null) return null;
-      return ns +
-          nx.$1.byteForCodeUnit(
-            charInRowForColumn(nx.$1.text, nx.$2, 0, goal, tabSize: _tabSize),
-          );
+  // Offset on row [k] of [p] closest to the goal column.
+  int _goalOnRow(LinePiece p, List<int> cuts, int k) {
+    var ci = charInRowForColumn(
+      p.text,
+      cuts,
+      k,
+      _goalColumn ?? 0,
+      tabSize: _tabSize,
+    );
+    // The end of a piece that is not the line's last is a cut as well: stay
+    // before it, on this row.
+    if (!p.isLast && ci >= p.text.length && ci > cuts[k]) {
+      ci--;
+      final u = p.text.codeUnitAt(ci);
+      if (ci > cuts[k] && u >= 0xDC00 && u < 0xE000) ci--;
     }
-    if (k > 0) {
-      return ls +
-          d.byteForCodeUnit(
-            charInRowForColumn(d.text, cuts, k - 1, goal, tabSize: _tabSize),
-          );
-    }
-    if (ls == 0) return off; // first line
-    final ps = await _skipHiddenLine(await doc.lineStartOf(ls - 1), -1);
-    final pv = await _lineRows(ps);
-    if (pv == null) return null;
-    final lastRow = pv.$2.length - 2;
-    return ps +
-        pv.$1.byteForCodeUnit(
-          charInRowForColumn(
-            pv.$1.text,
-            pv.$2,
-            lastRow,
-            goal,
-            tabSize: _tabSize,
-          ),
-        );
+    return p.start + p.byteOf(ci);
   }
 
+  // One vertical step by visual row (= logical line when nothing wraps):
+  // the caret moves to the neighbouring row of the same line, or the
+  // first/last row of the next/previous line, keeping _goalColumn.
   Future<int> _verticalOnce(int off, int dir) async {
     final doc = _doc!;
-    if (_wrapping) {
-      final r = await _verticalOnceWrapped(off, dir);
-      if (r != null) return r;
+    // End's row-end affinity only applies to the real caret, not to an
+    // intermediate step of a multi-row move.
+    final r = await _rowAt(
+      off,
+      atRowEnd: _caretAtRowEnd && off == _caretOffset,
+    );
+    final p = r.piece;
+    if (dir > 0) {
+      if (r.row + 2 < r.cuts.length) return _goalOnRow(p, r.cuts, r.row + 1);
+      if (p.next < 0) return off; // last line
+      var ns = p.next;
+      if (p.isLast) {
+        ns = await _skipHiddenLine(ns, 1);
+        if (_eofHidden(ns)) return off; // tail folded away
+      }
+      final nx = await doc.pieceAt(ns, _longLineLimit);
+      return _goalOnRow(nx, _boundariesOf(nx.text), 0);
     }
-    final curStart = await doc.lineStartOf(off);
-    int targetStart;
-    if (dir < 0) {
-      if (curStart == 0) return off; // already on the first line
-      targetStart = await doc.lineStartOf(
-        curStart - 1,
-      ); // previous line's start
+    if (r.row > 0) return _goalOnRow(p, r.cuts, r.row - 1);
+    final LinePiece pv;
+    if (!p.isFirst) {
+      pv = await doc.pieceAt(p.start - 1, _longLineLimit);
     } else {
-      final ns = await doc.nextLineStart(
-        off,
-      ); // next line's start (after the \n)
-      if (ns < 0) return off; // already on the last line
-      targetStart = ns;
+      if (p.start == 0) return off; // first line
+      final ps = await _skipHiddenLine(await doc.lineStartOf(p.start - 1), -1);
+      pv = await doc.pieceAt(await doc.lineEndOf(ps), _longLineLimit);
     }
-    targetStart = await _skipHiddenLine(targetStart, dir);
-    if (dir > 0 && _eofHidden(targetStart)) return off; // tail folded away
-    if (targetStart >= doc.length && dir > 0 && curStart >= doc.length) {
-      return off;
-    }
-    final targetEnd = await doc.lineEndOf(targetStart);
-    final d = await doc.readRangeDecoded(targetStart, targetEnd - targetStart);
-    // A target column inside a wide character snaps left (caret before that character); a
-    // line shorter than the target column stops at its end.
-    return targetStart +
-        d.byteForCodeUnit(
-          charIndexForColumn(d.text, _goalColumn ?? 0, tabSize: _tabSize),
-        );
+    final cuts = _boundariesOf(pv.text);
+    return _goalOnRow(pv, cuts, cuts.length - 2);
   }
 
   // Apply a caret move: update selection/caret, ensure visibility, repaint and restart the
@@ -4044,6 +4128,7 @@ class _EditorViewState extends State<EditorView>
       _wrapColumns,
       boundariesOf: _wrapMeasure,
       maps: win.maps,
+      parts: win.parts,
     );
     for (var i = rows.length - 1; i >= 0; i--) {
       if (c >= rows[i].offset) {
@@ -4063,14 +4148,17 @@ class _EditorViewState extends State<EditorView>
     await _setAnchor(offset, la.line);
   }
 
-  // Start of the visual row holding the caret (the line start when not
-  // wrapping). Same prefix approximation as _prevRowStart.
-  Future<int> _caretRowStart(int cls) async {
-    final doc = _doc!;
-    if (!_wrapping || _caretOffset <= cls) return cls;
-    if (_caretOffset - cls > _wrapBackScanCap) return cls;
-    final d = await doc.readRangeDecoded(cls, _caretOffset - cls);
-    return cls + d.byteForCodeUnit(lastRowCharStart(d.text, _boundariesOf));
+  // Start of the visual row holding [off].
+  Future<int> _rowStartOf(int off) async {
+    final r = await _rowAt(off);
+    return r.piece.start + r.piece.byteOf(r.cuts[r.row]);
+  }
+
+  // Where to put the anchor so that the line holding [off] is at the top: the
+  // line's start, or the row's when the line is overlong.
+  Future<int> _anchorFor(int off) async {
+    final p = await _doc!.pieceAt(off, _longLineLimit);
+    return p.isWhole ? p.lineStart : _rowStartOf(off);
   }
 
   // Scroll so the caret row is fully visible (vertical + horizontal).
@@ -4090,19 +4178,16 @@ class _EditorViewState extends State<EditorView>
     if (row < 0) {
       int newAnchor;
       if (cls <= _anchorOffset) {
-        newAnchor = cls; // scrolling up: caret line to the top
+        // Scrolling up: caret line to the top.
+        newAnchor = await _anchorFor(_caretOffset);
       } else {
         // Scrolling down: caret row becomes the last full row, so the anchor
         // is (full - 1) visual rows above it.
-        newAnchor = await _caretRowStart(cls);
-        if (_wrapping) {
-          for (var i = 0; i < full - 1; i++) {
-            final p = await _prevRowStart(newAnchor);
-            if (p == newAnchor) break;
-            newAnchor = p;
-          }
-        } else {
-          newAnchor = await doc.lineStartBack(newAnchor, full - 1);
+        newAnchor = await _rowStartOf(_caretOffset);
+        for (var i = 0; i < full - 1; i++) {
+          final p = await _prevRowStart(newAnchor);
+          if (p == newAnchor) break;
+          newAnchor = p;
         }
       }
       await _anchorTo(newAnchor);
@@ -4900,13 +4985,7 @@ class _EditorViewState extends State<EditorView>
     // _verticalOnce reads the goal column from the primary's slot.
     final savedGoal = _goalColumn;
     _goalColumn = edge.goal;
-    if (_goalColumn == null) {
-      final ls = await doc.lineStartOf(edge.caret);
-      _goalColumn = columnCount(
-        await doc.readRangeString(ls, edge.caret - ls),
-        tabSize: _tabSize,
-      );
-    }
+    _goalColumn ??= await _columnInRow(edge.caret);
     final goal = _goalColumn;
     final off = await _verticalOnce(edge.caret, dir);
     _goalColumn = savedGoal;
@@ -5052,7 +5131,7 @@ class _EditorViewState extends State<EditorView>
     if (doc == null) return false;
     final got = await _blockLines(blk);
     if (got == null) {
-      _toast(_l10n.trf('toast_sel_too_large_edit', [_blockMaxBytes >> 20]));
+      _blockRefused('toast_sel_too_large_edit');
       return true;
     }
     final (lines, starts, maps) = got;
@@ -5152,7 +5231,7 @@ class _EditorViewState extends State<EditorView>
     if (doc == null || blk == null) return false;
     final got = await _blockLines(blk);
     if (got == null) {
-      _toast(_l10n.trf('toast_sel_too_large_edit', [_blockMaxBytes >> 20]));
+      _blockRefused('toast_sel_too_large_edit');
       return true; // handled (don't fall through to the single-caret path, which would edit one line only)
     }
     final (lines, starts, maps) = got;
@@ -6637,7 +6716,7 @@ class _EditorViewState extends State<EditorView>
     _selAnchor = null;
     _colBlock = null;
     if (!_hexMode) {
-      _anchorOffset = await doc.lineStartOf(_anchorOffset);
+      _anchorOffset = await _anchorFor(_anchorOffset);
       final la = await doc.absoluteLineAt(_anchorOffset);
       _anchorLine = _anchorOffset == 0 ? 0 : la.line;
       _anchorLineExact = _anchorOffset == 0 || la.exact;
@@ -6930,7 +7009,7 @@ class _EditorViewState extends State<EditorView>
     _undo.breakCoalescing();
     _setModified(_undo.isDirty);
     if (_anchorOffset > 0) {
-      _anchorOffset = await doc.lineStartOf(
+      _anchorOffset = await _anchorFor(
         _hasBom ? _anchorOffset - bom.length : _anchorOffset + bom.length,
       );
     }
@@ -7141,6 +7220,9 @@ class _EditorViewState extends State<EditorView>
   // within the view).
   List<int> Function(String)? get _wrapMeasure {
     if (_wrapMode != 'window') return null;
+    // Not laid out yet: there is no width to measure against (the clamped
+    // minimum would cut a long line into thousands of rows).
+    if (_viewportW <= 1) return (line) => wrapBoundaries(line, 80);
     final w = _textViewW;
     final zoom = _zoom;
     return (line) => measuredWrapBoundaries(line, w, zoom: zoom);
@@ -7171,6 +7253,7 @@ class _EditorViewState extends State<EditorView>
       cols,
       boundariesOf: _wrapMeasure,
       maps: win.maps,
+      parts: win.parts,
     );
     _rowSpans = [
       for (final r in _rows)
@@ -7316,14 +7399,15 @@ class _EditorViewState extends State<EditorView>
     if (!_syncApplying) widget.controller.onScrollX?.call(_scrollX);
   }
 
-  // Start (byte offset) of the "next/previous visual row" when wrapping. The anchor may rest
-  // on a wrap point in the middle of a line — that is what makes a file with a 100MB line
-  // scrollable at all (otherwise the whole line is a single scroll unit).
-  //
-  // Scrolling back needs the line's prefix, so it reads from the line start to the current
-  // position; for an overlong line (beyond [_wrapBackScanCap]) it falls back to the line
-  // start instead of reading tens of MB to scroll one row.
-  static const int _wrapBackScanCap = 4 << 20; // 4MB
+  // Start (byte offset) of the "next/previous visual row". The anchor may rest
+  // on a wrap point in the middle of a line — that is what makes a file with a
+  // 100MB line scrollable at all (otherwise the whole line is a single scroll
+  // unit). Everything works on one piece of the line at a time (_rowAt).
+
+  int get _longLineLimit => AppSettings.instance.longLineLimit;
+
+  // Longest line prefix decoded just to show the caret's column.
+  static const int _columnScanCap = 1 << 20; // 1MB
 
   // Roughly how many characters fit on a row in window-width mode (only used to decide how
   // many bytes to read).
@@ -7344,16 +7428,21 @@ class _EditorViewState extends State<EditorView>
 
   Future<int> _nextRowStartRaw(int offset) async {
     final doc = _doc!;
-    if (!_wrapping) return doc.lineStartForward(offset, 1);
-    final cols = _wrapColumns > 0 ? _wrapColumns : _windowColumnsGuess;
-    // A character is at most 4 bytes; read enough to cover a row + newline.
-    final d = await doc.readRangeDecoded(offset, cols * 4 + 8);
-    if (d.text.isEmpty) return offset;
-    final next = nextRowCharOffset(d.text, _boundariesOf);
-    if (next == null) {
-      return doc.lineStartForward(offset, 1); // no next row in range
+    final p = await doc.pieceAt(offset, _longLineLimit);
+    if (_wrapping && offset < p.end) {
+      // The row starting at the anchor: a stretch of text is enough.
+      final from = p.unitOf(offset - p.start);
+      final cols = _wrapColumns > 0 ? _wrapColumns : _windowColumnsGuess;
+      for (var n = cols * 4 + 8; ; n *= 4) {
+        final whole = from + n >= p.text.length;
+        var to = whole ? p.text.length : from + n;
+        if (!whole && p.text.codeUnitAt(to) & 0xFC00 == 0xDC00) to++;
+        final cuts = _boundariesOf(p.text.substring(from, to));
+        if (cuts.length > 2) return p.start + p.byteOf(from + cuts[1]);
+        if (whole) break;
+      }
     }
-    return offset + d.byteForCodeUnit(next);
+    return p.next < 0 ? offset : p.next;
   }
 
   Future<int> _prevRowStart(int offset) async {
@@ -7364,29 +7453,20 @@ class _EditorViewState extends State<EditorView>
   }
 
   Future<int> _prevRowStartRaw(int offset) async {
+    if (offset <= 0) return 0;
     final doc = _doc!;
-    if (!_wrapping) return doc.lineStartBack(offset, 1);
-    final ls = await doc.lineStartOf(offset);
-    if (offset > ls) {
-      // Within the same line: back one wrap point.
-      if (offset - ls > _wrapBackScanCap) return ls;
+    var p = await doc.pieceAt(offset, _longLineLimit);
+    var text = p.text;
+    if (offset > p.start) {
       // The prefix's last row start IS the previous row's start.
-      final d = await doc.readRangeDecoded(ls, offset - ls);
-      final prev = lastRowCharStart(d.text, _boundariesOf);
-      return ls + d.byteForCodeUnit(prev);
+      text = text.substring(0, p.unitOf(offset - p.start));
+    } else {
+      // The last row of whatever comes before (the previous line's
+      // terminator belongs to its last piece).
+      p = await doc.pieceAt(offset - 1, _longLineLimit);
+      text = p.text;
     }
-    // Already at a line start: jump to the previous line's LAST row.
-    final prevLs = await doc.lineStartBack(offset, 1);
-    if (prevLs == offset) return offset; // at BOF
-    if (offset - prevLs > _wrapBackScanCap) return prevLs;
-    final d = await doc.readRangeDecoded(prevLs, offset - prevLs);
-    // Strip the trailing newline before computing wrap points (indices into
-    // the stripped text still map straight into the decoded range).
-    var t = d.text;
-    while (t.isNotEmpty && (t.endsWith('\n') || t.endsWith('\r'))) {
-      t = t.substring(0, t.length - 1);
-    }
-    return prevLs + d.byteForCodeUnit(lastRowCharStart(t, _boundariesOf));
+    return p.start + p.byteOf(lastRowCharStart(text, _boundariesOf));
   }
 
   Future<void> _drain() async {
@@ -7474,7 +7554,7 @@ class _EditorViewState extends State<EditorView>
       return;
     }
     final target = (f.clamp(0.0, 1.0) * file.size).round();
-    final off = await file.alignToLineStart(target);
+    final off = await _anchorFor(target);
     final la = await file.absoluteLineAt(
       off,
     ); // exact within the indexed prefix, else estimated
@@ -7531,7 +7611,8 @@ class _EditorViewState extends State<EditorView>
       _caretOffset = target;
       _goalColumn = null;
       _undo.breakCoalescing();
-      _ensureCaretVisibleX(off);
+      // Vertically too: a column deep in an overlong line is rows below.
+      await _ensureCaretVisible();
       if (mounted) setState(_restartBlink);
     }
   }
@@ -8427,6 +8508,17 @@ class _EditorViewState extends State<EditorView>
           (c - row.offset).clamp(0, row.contentBytes),
         );
         final ln = win.lineNumberAt(row.lineIndex);
+        if (win.partAt(row.lineIndex)?.startsMid ?? false) {
+          // The window starts inside this line: its column needs the text
+          // before, which the lookup below reads.
+          final known = _caretPosCache?.offset == c;
+          if (!known) _requestCaretPos(doc, c);
+          return (
+            line: ln >= 0 ? ln : _anchorLine,
+            exact: _anchorLineExact,
+            col: known ? _caretPosCache!.col : null,
+          );
+        }
         return (
           line: ln >= 0 ? ln : _anchorLine + row.lineIndex,
           exact: _anchorLineExact,
@@ -8438,11 +8530,14 @@ class _EditorViewState extends State<EditorView>
     if (cache != null && cache.offset == c) {
       return (line: cache.line, exact: cache.exact, col: cache.col);
     }
-    if (_caretPosPending != c) {
-      _caretPosPending = c;
-      _lookupCaretPos(doc, c);
-    }
+    _requestCaretPos(doc, c);
     return null;
+  }
+
+  void _requestCaretPos(Document doc, int c) {
+    if (_caretPosPending == c) return;
+    _caretPosPending = c;
+    _lookupCaretPos(doc, c);
   }
 
   Future<void> _lookupCaretPos(Document doc, int c) =>
@@ -8453,7 +8548,7 @@ class _EditorViewState extends State<EditorView>
       final la = await doc.absoluteLineAt(c);
       final ls = await doc.lineStartOf(c);
       int? col;
-      if (c - ls <= _wrapBackScanCap) {
+      if (c - ls <= _columnScanCap) {
         final d = await doc.readRangeDecoded(ls, c - ls);
         col = charColumn(d.text, d.text.length, _tabSize);
       }

@@ -19,6 +19,7 @@ import 'package:characters/characters.dart';
 
 import 'encoding/codecs.dart';
 import 'large_file.dart';
+import 'line_pieces.dart';
 import 'piece_tree.dart';
 
 /// A visible window: start offset, start line (display hint), each line's
@@ -33,7 +34,22 @@ class DocWindow {
     this.atEof, {
     this.maps = const [],
     this.lineNumbers,
+    this.parts,
+    this.stoppedInLine = false,
   });
+
+  /// Per entry of [lines]: how it relates to its logical line when it is only
+  /// a part of it (null entry = a complete line). Null = all complete.
+  final List<LinePart?>? parts;
+
+  LinePart? partAt(int i) {
+    final p = parts;
+    return p != null && i < p.length ? p[i] : null;
+  }
+
+  /// The read gave up on a line longer than its `maxLineBytes`; that line
+  /// starts at [nextOffset] and is not in [lines].
+  final bool stoppedInLine;
 
   /// Absolute 0-based line number of each entry of [lines] (-1 = unknown)
   /// when the window is not contiguous — code folding skipped lines — so
@@ -228,6 +244,8 @@ class Document {
       if (_orig.size > 0 || _edited) _treeLfExact = false;
     }
     _unitAligned = _documentUnitAligned();
+    _lineRun = null;
+    _segCache = null;
   }
 
   // Newline shorthand for the current codec (a newline is one code unit of
@@ -372,6 +390,7 @@ class Document {
     int startOffset,
     int rowCount, {
     int startLine = -1,
+    int? maxLineBytes,
   }) async {
     final lines = <String>[];
     final offsets = <int>[];
@@ -425,6 +444,7 @@ class Document {
     final u = _u, le = _le;
     var unitPos = 0, unitVal = 0;
 
+    var stopped = false;
     outer:
     for (final ref in refs) {
       var pos = ref.start;
@@ -435,6 +455,11 @@ class Document {
         if (bytes.isEmpty) break;
         for (var i = 0; i < bytes.length; i++) {
           final b = bytes[i];
+          // + 2 units: a terminator is not content.
+          if (maxLineBytes != null && cur.length > maxLineBytes + 2 * u) {
+            stopped = true;
+            break outer;
+          }
           docOffset++;
           if (u == 1) {
             if (b == 10) {
@@ -479,7 +504,7 @@ class Document {
       }
     }
 
-    if (lines.length < rowCount) {
+    if (lines.length < rowCount && !stopped) {
       // Reached EOF: add split('\n')'s last segment. When the content ends
       // with \n, cur is empty → an empty trailing line (otherwise the screen
       // is one row short and a caret at EOF lands on an undrawn line).
@@ -495,8 +520,274 @@ class Document {
       next,
       atEof,
       maps: maps,
+      stoppedInLine: stopped,
     );
   }
+
+  // ── overlong lines (see line_pieces.dart) ───────────────────
+
+  // Largest character boundary <= [g] on the line starting at [lineStart].
+  // Reads only a few bytes around [g]. Double-byte families cannot tell a
+  // lead from a trail byte locally, so they resynchronize on a byte below
+  // 0x30, which is never part of a multi-byte character.
+  Future<int> _charFloor(int lineStart, int g) async {
+    if (g <= lineStart || g >= _tree.length) return g;
+    final c = codec;
+    if (_u == 4 || c is SingleByteCodec) return g;
+    if (_u == 2) {
+      if (g - 2 < lineStart) return g;
+      final b = await readRangeBytes(g - 2, 4);
+      if (b.length < 4) return g;
+      final hi = unitValueAt(b, 0, 2, _le), lo = unitValueAt(b, 2, 2, _le);
+      final pair = hi & 0xFC00 == 0xD800 && lo & 0xFC00 == 0xDC00;
+      return pair ? g - 2 : g;
+    }
+    if (c is Utf8TextCodec) {
+      final from = g - 3 < lineStart ? lineStart : g - 3;
+      final b = await readRangeBytes(from, g - from + 1);
+      var i = b.length - 1;
+      while (i > 0 && b[i] & 0xC0 == 0x80) {
+        i--;
+      }
+      final need = b[i] >= 0xF0 ? 4 : (b[i] >= 0xE0 ? 3 : (b[i] >= 0xC0 ? 2 : 1));
+      return i + need > b.length - 1 ? from + i : g; // else: stray trail bytes
+    }
+    const back = 4096;
+    final from = g - back < lineStart ? lineStart : g - back;
+    final b = await readRangeBytes(from, g - from);
+    var i = b.length - 1;
+    while (i >= 0 && b[i] >= 0x30) {
+      i--;
+    }
+    final sync = from + i + 1;
+    if (sync >= g) return g;
+    final d = c.decode(await readRangeBytes(sync, g - sync + 4));
+    return sync + d.byteForCodeUnit(d.codeUnitForByte(g - sync));
+  }
+
+  // The last segment decoded by [pieceAt]; walking a long line piece by piece
+  // hits the same one several times.
+  _Segment? _segCache;
+
+  Future<_Segment> _segmentAt(int lineStart, int k, int cap) async {
+    final hit = _segCache;
+    if (hit != null &&
+        hit.lineStart == lineStart &&
+        hit.index == k &&
+        hit.cap == cap) {
+      return hit;
+    }
+    final rev = _rev;
+    final size = segmentBytes(cap);
+    final nominalEnd = lineStart + (k + 1) * size;
+    final start = k == 0
+        ? lineStart
+        : await _charFloor(lineStart, lineStart + k * size);
+    final want = nominalEnd - start + 2 * _u;
+    // Most lines are short: start small, read the full segment if needed.
+    var bytes = await readRangeBytes(start, want < 1024 ? want : 1024);
+    var nl = _firstNewline(bytes);
+    if (nl < 0 && bytes.length < want && start + bytes.length < _tree.length) {
+      bytes = await readRangeBytes(start, want);
+      nl = _firstNewline(bytes);
+    }
+    // End of the line's content and start of the next line, if in reach.
+    var end = -1, nextLine = -1;
+    if (nl >= 0) {
+      end = start + nl;
+      if (nl >= _u && unitValueAt(bytes, nl - _u, _u, _le) == 13) end -= _u;
+      nextLine = start + nl + _u;
+    } else if (start + bytes.length >= _tree.length) {
+      end = _tree.length;
+    }
+    final isLast = end >= 0 && end <= nominalEnd;
+    if (!isLast) {
+      end = await _charFloor(lineStart, nominalEnd);
+      nextLine = -1;
+    }
+    final d = codec.decode(Uint8List.sublistView(bytes, 0, end - start));
+    final seg = _Segment(lineStart, k, cap, start, end, nextLine, isLast, d);
+    if (rev == _rev) _segCache = seg;
+    return seg;
+  }
+
+  int _firstNewline(Uint8List b) {
+    if (_u == 1) return b.indexOf(10);
+    for (var i = 0; i + _u <= b.length; i += _u) {
+      if (unitValueAt(b, i, _u, _le) == 10) return i;
+    }
+    return -1;
+  }
+
+  /// The piece holding [offset] when lines are cut every [cap] code units.
+  /// An offset on a cut belongs to the piece starting there; one at the end
+  /// of a line (or inside its terminator) to the line's last piece. Costs a
+  /// segment read plus the line-start lookup, whatever the line's length.
+  Future<LinePiece> pieceAt(int offset, int cap) async {
+    final off = offset < 0
+        ? 0
+        : (offset > _tree.length ? _tree.length : offset);
+    final ls = await lineStartOf(off);
+    var k = (off - ls) ~/ segmentBytes(cap);
+    var seg = await _segmentAt(ls, k, cap);
+    // The grid point was snapped back past [off]'s segment, or the line ends
+    // exactly at (or just before) it: step back.
+    while (k > 0 && (seg.start > off || (seg.isLast && seg.end <= seg.start))) {
+      seg = await _segmentAt(ls, --k, cap);
+    }
+    // [off] is inside the character that straddles the nominal end.
+    if (!seg.isLast && off >= seg.end) seg = await _segmentAt(ls, k + 1, cap);
+    final d = seg.text;
+    final cuts = pieceCuts(d.text, cap);
+    var i = 0;
+    while (i + 2 < cuts.length &&
+        seg.start + d.byteForCodeUnit(cuts[i + 1]) <= off) {
+      i++;
+    }
+    final a = cuts[i], b = cuts[i + 1];
+    final a0 = d.byteForCodeUnit(a);
+    final map = Uint32List(b - a + 1);
+    for (var j = 0; j <= b - a; j++) {
+      map[j] = d.byteForCodeUnit(a + j) - a0;
+    }
+    final isLast = seg.isLast && i + 2 == cuts.length;
+    return LinePiece(
+      lineStart: ls,
+      start: seg.start + a0,
+      end: seg.start + d.byteForCodeUnit(b),
+      nextLine: isLast ? seg.nextLine : -1,
+      isLast: isLast,
+      text: d.text.substring(a, b),
+      map: map,
+    );
+  }
+
+  /// Like [readWindow], but lines longer than [cap] code units come as one
+  /// entry per piece (see [DocWindow.parts]), so a window over a huge line
+  /// only reads what it shows. [startOffset] may be inside a line. Stops
+  /// early once [maxChars] code units have been collected.
+  Future<DocWindow> readPieces(
+    int startOffset,
+    int rowCount, {
+    required int cap,
+    int startLine = -1,
+    int? maxChars,
+  }) async {
+    final lines = <String>[];
+    final offsets = <int>[];
+    final maps = <Uint32List>[];
+    final nums = <int>[];
+    final parts = <LinePart?>[];
+    var anyPart = false;
+    var chars = 0;
+    var pos = startOffset;
+    var ln = startLine;
+    var atEof = false;
+    bool full() =>
+        lines.length >= rowCount || (maxChars != null && chars >= maxChars);
+    void add(int off, String text, Uint32List map, LinePart? part) {
+      lines.add(text);
+      offsets.add(off);
+      maps.add(map);
+      nums.add(ln);
+      parts.add(part);
+      if (part != null) anyPart = true;
+      chars += text.length;
+    }
+
+    // Text before a piece, for the highlighter.
+    Future<String> contextOf(int lineStart, int pieceStart) async {
+      if (pieceStart <= lineStart) return '';
+      final n = lines.length;
+      if (n > 0 && offsets[n - 1] + maps[n - 1].last == pieceStart) {
+        final t = lines[n - 1];
+        if (t.length >= _contextChars) {
+          return t.substring(t.length - _contextChars);
+        }
+      }
+      final g = pieceStart - _contextChars * _u;
+      final from = g <= lineStart ? lineStart : await _charFloor(lineStart, g);
+      return readRangeString(from, pieceStart - from);
+    }
+
+    // Whether [pos] is inside a line that has to be read piece by piece.
+    var mid = pos > 0 && pos <= _tree.length && await lineStartOf(pos) != pos;
+    while (!full() && !atEof) {
+      if (mid) {
+        final p = await pieceAt(pos, cap);
+        final skip = p.unitOf(pos - p.start);
+        final skipB = p.map[skip];
+        final map = skip == 0
+            ? p.map
+            : Uint32List.fromList([
+                for (var j = skip; j < p.map.length; j++) p.map[j] - skipB,
+              ]);
+        add(
+          p.start + skipB,
+          p.text.substring(skip),
+          map,
+          p.isWhole && skip == 0
+              ? null
+              : LinePart(
+                  lineStart: p.lineStart,
+                  pieceStart: p.start,
+                  startsMid: !p.isFirst || skip > 0,
+                  endsMid: !p.isLast,
+                  lead: p.text.substring(0, skip),
+                  context: await contextOf(p.lineStart, p.start),
+                ),
+        );
+        if (!p.isLast) {
+          pos = p.end;
+        } else if (p.nextLine < 0) {
+          pos = _tree.length;
+          atEof = true;
+        } else {
+          pos = p.nextLine;
+          if (ln >= 0) ln++;
+          mid = false;
+        }
+        continue;
+      }
+      final w = await readWindow(
+        pos,
+        rowCount - lines.length,
+        maxLineBytes: segmentBytes(cap),
+      );
+      pos = w.nextOffset;
+      atEof = w.atEof;
+      for (var i = 0; i < w.lines.length; i++) {
+        if (w.lines[i].length > cap) {
+          pos = w.offsets[i]; // cut it on the next round
+          atEof = false;
+          mid = true;
+          break;
+        }
+        add(w.offsets[i], w.lines[i], w.maps[i], null);
+        if (ln >= 0) ln++;
+        if (full() && i + 1 < w.lines.length) {
+          pos = w.offsets[i + 1];
+          atEof = false;
+          break;
+        }
+      }
+      if (w.stoppedInLine && !mid) mid = pos == w.nextOffset;
+      if (w.lines.isEmpty && !w.stoppedInLine) break;
+    }
+    return DocWindow(
+      startOffset,
+      startLine,
+      lines,
+      offsets,
+      pos,
+      atEof,
+      maps: maps,
+      lineNumbers: anyPart ? nums : null,
+      parts: anyPart ? parts : null,
+    );
+  }
+
+  static const int _contextChars = 1024;
 
   /// Stream the whole document into [sink] (for saving): read piece by piece
   /// (original from disk, add from memory) and write in chunks, never holding
@@ -828,17 +1119,49 @@ class Document {
   Future<int> lineStartOf(int offset) async {
     if (offset <= 0) return 0;
     final u = _u, le = _le;
-    var hi = offset - offset % u;
+    final from = offset - offset % u;
+    final rev = _rev;
+    var hi = from;
+    // Remember the newline-free run behind the result, so repeated lookups
+    // inside one huge line do not scan back to its start every time.
+    int found(int start) {
+      if (rev == _rev) {
+        final r = _lineRun;
+        _lineRun = r != null && r.$1 == start && r.$2 > from
+            ? r
+            : (start, from);
+      }
+      return start;
+    }
+
     while (hi > 0) {
+      final run = _lineRun;
+      if (run != null && rev == _rev && hi >= run.$1 && hi <= run.$2) {
+        return found(run.$1);
+      }
       var lo = hi - _readStep < 0 ? 0 : hi - _readStep;
       lo -= lo % u;
       final bytes = await readRangeBytes(lo, hi - lo);
       for (var i = ((bytes.length ~/ u) - 1) * u; i >= 0; i -= u) {
-        if (unitValueAt(bytes, i, u, le) == 10) return lo + i + u;
+        if (unitValueAt(bytes, i, u, le) == 10) return found(lo + i + u);
       }
       hi = lo;
     }
-    return 0;
+    return found(0);
+  }
+
+  // (start of a line, offset up to which no newline follows it), for the line
+  // looked up last. Edits before it drop it, edits inside shorten it.
+  (int, int)? _lineRun;
+  int _rev = 0; // bumped by every byte splice
+
+  void _touch(int offset) {
+    _rev++;
+    _segCache = null;
+    final r = _lineRun;
+    if (r == null || offset >= r.$2) return;
+    final at = offset - offset % _u;
+    _lineRun = at < r.$1 ? null : (r.$1, at);
   }
 
   /// Line number of the line containing [offset] (0-based, exact).
@@ -885,6 +1208,7 @@ class Document {
       }
     }
     _tree.insertPieceAt(offset, 1, start, bytes.length, lf);
+    _touch(offset);
     if (!safe) await _recountAfterMutation();
     onSplice?.call(offset, bytes.length);
     return ReverseEdit._delete(offset, bytes.length);
@@ -944,6 +1268,7 @@ class Document {
     await _ensureBoundary(off, exactLf: safe);
     await _ensureBoundary(off + len, exactLf: safe);
     final removed = _tree.removeRange(off, len);
+    _touch(off);
     if (!safe) await _recountAfterMutation();
     onSplice?.call(off, -len);
     return ReverseEdit._insertPieces(off, removed);
@@ -983,6 +1308,7 @@ class Document {
               ? await _bufNewlines(p.buffer, p.start, p.length)
               : 0;
           _tree.insertPieceAt(cursor, p.buffer, p.start, p.length, lf);
+          _touch(cursor);
           cursor += p.length;
         }
         if (!safe) await _recountAfterMutation();
@@ -1213,6 +1539,22 @@ class Document {
     map[d.text.length] = d.byteLength;
     return (d.text, map);
   }
+}
+
+class _Segment {
+  const _Segment(
+    this.lineStart,
+    this.index,
+    this.cap,
+    this.start,
+    this.end,
+    this.nextLine,
+    this.isLast,
+    this.text,
+  );
+  final int lineStart, index, cap, start, end, nextLine;
+  final bool isLast;
+  final DecodedText text;
 }
 
 /// undo/redo stack (reverse-command model, with coalescing).

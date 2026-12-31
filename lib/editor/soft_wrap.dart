@@ -10,6 +10,7 @@ import 'dart:typed_data';
 
 import 'column_block.dart';
 import 'highlight.dart';
+import 'line_pieces.dart';
 
 /// One visual row produced by wrapping.
 class WrapRow {
@@ -132,18 +133,25 @@ int byteOffsetOfChar(String line, int charIndex) =>
 /// [maps] (optional, parallel to [lines]) are the per-line byte<->code-unit
 /// maps from the document's codec (`DocWindow.maps`); rows then carry exact
 /// byte offsets for any encoding instead of assuming UTF-8.
+///
+/// [parts] (optional, parallel to [lines]) marks entries that are only a part
+/// of their logical line, so its middle rows are not taken for its first/last.
 List<WrapRow> wrapWindow(
   List<String> lines,
   List<int> offsets,
   int columns, {
   List<int> Function(String line)? boundariesOf,
   List<Uint32List>? maps,
+  List<LinePart?>? parts,
 }) {
   final rows = <WrapRow>[];
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
     final base = i < offsets.length ? offsets[i] : 0;
     final lineMap = maps != null && i < maps.length ? maps[i] : null;
+    final part = parts != null && i < parts.length ? parts[i] : null;
+    final startsMid = part?.startsMid ?? false;
+    final endsMid = part?.endsMid ?? false;
     if (boundariesOf == null && (columns <= 0 || line.length <= columns)) {
       rows.add(
         WrapRow(
@@ -151,8 +159,8 @@ List<WrapRow> wrapWindow(
           offset: base,
           lineIndex: i,
           charStart: 0,
-          isFirst: true,
-          isLast: true,
+          isFirst: !startsMid,
+          isLast: !endsMid,
           map: lineMap,
         ),
       );
@@ -178,8 +186,8 @@ List<WrapRow> wrapWindow(
               (lineMap != null ? rowByteStart : byteOffsetOfChar(line, a)),
           lineIndex: i,
           charStart: a,
-          isFirst: k == 0,
-          isLast: k + 2 == cuts.length,
+          isFirst: k == 0 && !startsMid,
+          isLast: k + 2 == cuts.length && !endsMid,
           map: rowMap,
         ),
       );
@@ -192,8 +200,20 @@ List<WrapRow> wrapWindow(
 List<HlSpan> sliceSpans(List<HlSpan>? spans, int charStart, int charEnd) {
   if (spans == null || spans.isEmpty) return const [];
   final out = <HlSpan>[];
-  for (final s in spans) {
-    if (s.end <= charStart || s.start >= charEnd) continue;
+  // Spans are sorted and do not overlap: find the first one that matters (a
+  // huge line has hundreds of thousands, and every row slices them).
+  var lo = 0, hi = spans.length;
+  while (lo < hi) {
+    final mid = (lo + hi) >> 1;
+    if (spans[mid].end <= charStart) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  for (var i = lo; i < spans.length; i++) {
+    final s = spans[i];
+    if (s.start >= charEnd) break;
     final a = (s.start < charStart ? charStart : s.start) - charStart;
     final b = (s.end > charEnd ? charEnd : s.end) - charStart;
     if (b > a) out.add(HlSpan(a, b, s.style));

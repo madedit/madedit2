@@ -40,6 +40,20 @@ List<List<HlSpan>> mapSpansToLines(
 
   final byLine = [for (final _ in lines) <HlSpan>[]];
   var i = 0; // line containing the current span's start
+  // Where the last conversion stopped: spans come in order, so a non-ASCII
+  // line is walked once instead of from its start for every span.
+  var curLine = -1, curByte = 0, curChar = 0;
+  int toChar(int j, int byte) {
+    if (ascii[j]) return _byteToChar(lines[j], byte, true);
+    if (curLine != j || byte < curByte) {
+      curLine = j;
+      curByte = 0;
+      curChar = 0;
+    }
+    (curByte, curChar) = _advance(lines[j], byte, curByte, curChar);
+    return curChar;
+  }
+
   for (final s in spans) {
     while (i > 0 && lineStart[i] > s.start) {
       i--;
@@ -53,8 +67,8 @@ List<List<HlSpan>> mapSpansToLines(
       final bs = (s.start > ls ? s.start : ls) - ls;
       final be = (s.end < le ? s.end : le) - ls;
       if (be <= bs) continue;
-      final cs = _byteToChar(lines[j], bs, ascii[j]);
-      final ce = _byteToChar(lines[j], be, ascii[j]);
+      final cs = toChar(j, bs);
+      final ce = toChar(j, be);
       if (ce > cs) byLine[j].add(HlSpan(cs, ce, s.style));
     }
   }
@@ -67,7 +81,12 @@ List<List<HlSpan>> mapSpansToLines(
 int _byteToChar(String line, int byteWithin, bool ascii) {
   if (byteWithin <= 0) return 0;
   if (ascii) return byteWithin < line.length ? byteWithin : line.length;
-  var b = 0, i = 0;
+  return _advance(line, byteWithin, 0, 0).$2;
+}
+
+// Walk from (byte [b], code unit [i]) to the first character at or past
+// [byteWithin]; returns the position reached.
+(int, int) _advance(String line, int byteWithin, int b, int i) {
   final n = line.length;
   while (i < n && b < byteWithin) {
     final u = line.codeUnitAt(i);
@@ -85,5 +104,5 @@ int _byteToChar(String line, int byteWithin, bool ascii) {
       i += 1;
     }
   }
-  return i;
+  return (b, i);
 }
