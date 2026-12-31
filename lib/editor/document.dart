@@ -95,11 +95,17 @@ class ReverseEdit {
   factory ReverseEdit.group(List<ReverseEdit> parts) =>
       ReverseEdit._group(parts);
 
-  factory ReverseEdit._group(List<ReverseEdit> parts) {
+  factory ReverseEdit._group(List<ReverseEdit> parts, [int? offset]) {
     final real = parts.where((p) => !p.isNoop).toList();
     if (real.isEmpty) return ReverseEdit._noop();
-    if (real.length == 1) return real.first;
-    return ReverseEdit._(_EditKind.group, real.first.offset, 0, const [], real);
+    if (real.length == 1 && offset == null) return real.first;
+    return ReverseEdit._(
+      _EditKind.group,
+      offset ?? real.first.offset,
+      0,
+      const [],
+      real,
+    );
   }
 
   final _EditKind _kind;
@@ -180,6 +186,7 @@ class Document {
   final List<int> _add = []; // add buffer (append-only)
   bool _edited = false; // whether any edit happened (tree vs index coords)
   bool _treeLfExact = false; // every piece's lf matches the CURRENT codec's newline rules?
+  bool _unitAligned = true; // piece boundaries and buffer starts are unit-aligned?
   Future<void>? _lfFix; // in-flight recount, shared by concurrent callers
 
   /// Notified on every byte splice — insert (+delta at offset) or delete
@@ -220,6 +227,7 @@ class Document {
       // counts, hence the _edited check too.
       if (_orig.size > 0 || _edited) _treeLfExact = false;
     }
+    _unitAligned = _documentUnitAligned();
   }
 
   // Newline shorthand for the current codec (a newline is one code unit of
@@ -368,9 +376,9 @@ class Document {
     final lines = <String>[];
     final offsets = <int>[];
     final maps = <Uint32List>[];
-    void addLine(int offset, List<int> bytes) {
+    void addLine(int offset, List<int> bytes, {bool stripCR = false}) {
       offsets.add(offset);
-      final (text, map) = _decodeLine(bytes);
+      final (text, map) = _decodeLine(bytes, stripCR: stripCR);
       lines.add(text);
       maps.add(map);
     }
@@ -430,7 +438,11 @@ class Document {
           docOffset++;
           if (u == 1) {
             if (b == 10) {
-              addLine(curLineStart, cur);
+              addLine(
+                curLineStart,
+                cur,
+                stripCR: cur.isNotEmpty && cur.last == 13,
+              );
               cur.clear();
               curLineStart = docOffset;
               if (lines.length >= rowCount) break outer;
@@ -445,7 +457,12 @@ class Document {
           if (unitPos == u) {
             if (unitVal == 10) {
               cur.removeRange(cur.length - u, cur.length);
-              addLine(curLineStart, cur);
+              addLine(
+                curLineStart,
+                cur,
+                stripCR: cur.length >= u &&
+                    unitValueAt(cur, cur.length - u, u, le) == 13,
+              );
               cur.clear();
               curLineStart = docOffset;
               if (lines.length >= rowCount) {
@@ -829,6 +846,7 @@ class Document {
     await _ensureTreeLfExact(); // a codec switch may have left the tree stale
     if (offset <= 0) return 0;
     if (offset >= _tree.length) return _tree.lineFeeds;
+    if (_u > 1 && !_unitAligned) return _lineAtOffsetByScan(offset);
     final loc = _tree.locate(offset);
     if (loc == null) return _tree.lineFeeds;
     final within = await _bufNewlines(loc.buffer, loc.bufStart, loc.within);
@@ -851,20 +869,23 @@ class Document {
   Future<ReverseEdit> insertBytes(int offset, List<int> bytes) async {
     if (bytes.isEmpty) return ReverseEdit._noop();
     await _ensureTreeLfExact();
+    final safe = _unitEditSafe(offset, bytes.length);
     _edited = true;
-    await _ensureBoundary(offset);
+    await _ensureBoundary(offset, exactLf: safe);
     final start = _add.length;
     _add.addAll(bytes);
-    int lf;
-    if (_u == 1) {
-      lf = 0;
-      for (final b in bytes) {
-        if (b == 10) lf++;
+    var lf = 0;
+    if (safe) {
+      if (_u == 1) {
+        for (final b in bytes) {
+          if (b == 10) lf++;
+        }
+      } else {
+        lf = _countNlUnits(bytes, 0, bytes.length);
       }
-    } else {
-      lf = _countNlUnits(bytes, 0, bytes.length);
     }
     _tree.insertPieceAt(offset, 1, start, bytes.length, lf);
+    if (!safe) await _recountAfterMutation();
     onSplice?.call(offset, bytes.length);
     return ReverseEdit._delete(offset, bytes.length);
   }
@@ -882,6 +903,26 @@ class Document {
     final len = (offset + bytes.length > _tree.length)
         ? _tree.length - offset
         : bytes.length;
+    if (_u > 1) {
+      // Keep piece boundaries on code-unit boundaries even when the requested
+      // hex overwrite covers only part of a unit. Bytes outside the requested
+      // range are read back unchanged, so this preserves the exact edit.
+      final start = offset - offset % _u;
+      final requestedEnd = offset + len;
+      final roundedEnd = ((requestedEnd + _u - 1) ~/ _u) * _u;
+      final end = roundedEnd > _tree.length ? _tree.length : roundedEnd;
+      if (end > start) {
+        final old = await readRangeBytes(start, end - start);
+        final replacement = List<int>.from(old);
+        final relative = offset - start;
+        for (var i = 0; i < len; i++) {
+          replacement[relative + i] = bytes[i];
+        }
+        final del = await delete(start, replacement.length);
+        final ins = await insertBytes(start, replacement);
+        return ReverseEdit._group([ins, del], offset);
+      }
+    }
     final del = await delete(offset, len);
     final ins = await insertBytes(offset, bytes.sublist(0, len));
     return ReverseEdit._group([ins, del]); // undo: remove the new bytes first, then re-insert the old
@@ -898,10 +939,12 @@ class Document {
     final len = end - off;
     if (len <= 0) return ReverseEdit._noop();
     await _ensureTreeLfExact();
+    final safe = _unitEditSafe(off, len);
     _edited = true;
-    await _ensureBoundary(off);
-    await _ensureBoundary(off + len);
+    await _ensureBoundary(off, exactLf: safe);
+    await _ensureBoundary(off + len, exactLf: safe);
     final removed = _tree.removeRange(off, len);
+    if (!safe) await _recountAfterMutation();
     onSplice?.call(off, -len);
     return ReverseEdit._insertPieces(off, removed);
   }
@@ -916,18 +959,33 @@ class Document {
         return delete(e.offset, e.length);
       case _EditKind.insertPieces:
         await _ensureTreeLfExact();
-        await _ensureBoundary(e.offset);
-        var cursor = e.offset;
         var total = 0;
         for (final p in e.pieces) {
-          // The removed pieces were recorded under the rules active at delete
-          // time; a later codec switch does not reach them (they are not in
-          // the tree to be recounted), so re-count lf under the CURRENT rules.
-          final lf = await _bufNewlines(p.buffer, p.start, p.length);
-          _tree.insertPieceAt(cursor, p.buffer, p.start, p.length, lf);
-          cursor += p.length;
           total += p.length;
         }
+        var safe = _unitEditSafe(e.offset, total);
+        if (safe && _u > 1) {
+          var check = e.offset;
+          for (final p in e.pieces) {
+            if (p.length % _u != 0 || (check - p.start) % _u != 0) {
+              safe = false;
+              break;
+            }
+            check += p.length;
+          }
+        }
+        await _ensureBoundary(e.offset, exactLf: safe);
+        var cursor = e.offset;
+        for (final p in e.pieces) {
+          // Re-count under the current rules when the restored pieces are
+          // aligned; otherwise the full document recount below is required.
+          final lf = safe
+              ? await _bufNewlines(p.buffer, p.start, p.length)
+              : 0;
+          _tree.insertPieceAt(cursor, p.buffer, p.start, p.length, lf);
+          cursor += p.length;
+        }
+        if (!safe) await _recountAfterMutation();
         onSplice?.call(e.offset, total);
         return ReverseEdit._delete(e.offset, total);
       case _EditKind.insertBytes:
@@ -939,7 +997,7 @@ class Document {
         for (final part in e.parts) {
           redo.add(await apply(part));
         }
-        return ReverseEdit._group(redo.reversed.toList());
+        return ReverseEdit._group(redo.reversed.toList(), e.offset);
     }
   }
 
@@ -989,11 +1047,11 @@ class Document {
   // Unedited: correct the single piece from the index (files above the
   // auto-index cap build it here: parallel isolates beat a serial scan and
   // leave the chunk table for later piece splits).
-  // Edited: recount each piece under the new rules. Add-buffer pieces scan
-  // in memory; original ranges are disjoint and ascending, so the piece scans
-  // together are one sequential pass over the live file bytes. Concurrent
-  // callers share one in-flight recount; tree mutations only ever happen
-  // after an ensure completed, so counts cannot be applied to a changed tree.
+  // Edited: recount the live document stream under the new rules. Arbitrary
+  // byte edits can make code units and piece boundaries disagree, so scanning
+  // each buffer independently is not sufficient. Concurrent callers share one
+  // in-flight recount; tree mutations only ever happen after an ensure
+  // completed, so counts cannot be applied to a changed tree.
   Future<void> _ensureTreeLfExact() {
     if (_treeLfExact) return Future.value();
     return _lfFix ??= (() async {
@@ -1006,32 +1064,106 @@ class Document {
         }
         final lf = size == 0 ? 0 : _orig.lineCount - 1;
         _tree.setSinglePieceLf(lf);
+        _unitAligned = _documentUnitAligned();
         _treeLfExact = true;
         return;
       }
-      final ranges = <(int, int, int)>[];
-      _tree.visitFrom(0, (b, s, l) {
-        ranges.add((b, s, l));
-        return true;
-      });
-      final counts = <int>[];
-      for (final (b, s, l) in ranges) {
-        counts.add(
-          b == 1
-              ? _countNlUnits(_add, s, s + l)
-              : await _orig.newlinesIn(s, s + l),
-        );
-      }
-      var i = 0;
-      _tree.recomputeLf((b, s, l) => counts[i++]);
+      await _recountEditedLf();
+      _unitAligned = _documentUnitAligned();
       _treeLfExact = true;
     })().whenComplete(() => _lfFix = null);
   }
 
-  Future<void> _ensureBoundary(int offset) async {
+  /// Recount newline units over the live document byte stream. Unit boundaries
+  /// are document-relative, not buffer-relative: an arbitrary byte edit can
+  /// make a piece start in the middle of a code unit. A newline is assigned to
+  /// the piece containing its first byte, including when the unit crosses a
+  /// piece boundary.
+  Future<void> _recountEditedLf() async {
+    final ranges = <({int docStart, int length})>[];
+    var docStart = 0;
+    _tree.visitFrom(0, (b, s, l) {
+      ranges.add((docStart: docStart, length: l));
+      docStart += l;
+      return true;
+    });
+    final counts = List<int>.filled(ranges.length, 0);
+    var piece = 0;
+    final length = _tree.length;
+    for (var pos = 0; pos < length;) {
+      final want = length - pos < _readStep ? length - pos : _readStep;
+      final bytes = await readRangeBytes(pos, want);
+      if (bytes.isEmpty) break;
+      final firstUnit = ((pos + _u - 1) ~/ _u) * _u;
+      for (var p = firstUnit;
+          p + _u <= pos + bytes.length;
+          p += _u) {
+        if (unitValueAt(bytes, p - pos, _u, _le) != 10) continue;
+        while (piece + 1 < ranges.length &&
+            p >= ranges[piece].docStart + ranges[piece].length) {
+          piece++;
+        }
+        if (piece < ranges.length) counts[piece]++;
+      }
+      pos += bytes.length;
+    }
+    var i = 0;
+    _tree.recomputeLf((b, s, l) => counts[i++]);
+  }
+
+  /// Whether the existing piece/buffer alignment permits incremental LF
+  /// bookkeeping. This is a structural check, not a scan of the file bytes.
+  bool _documentUnitAligned() {
+    if (_u == 1) return true;
+    if (_tree.length % _u != 0) return false;
+    var docOffset = 0;
+    var aligned = true;
+    _tree.visitFrom(0, (b, s, l) {
+      if (docOffset % _u != 0 || (docOffset - s) % _u != 0) {
+        aligned = false;
+      }
+      docOffset += l;
+      return true;
+    });
+    return aligned && docOffset == _tree.length;
+  }
+
+  bool _unitEditSafe(int offset, int length) =>
+      _u == 1 ||
+      (_unitAligned && offset % _u == 0 && length % _u == 0);
+
+  Future<void> _recountAfterMutation() async {
+    _treeLfExact = false;
+    await _ensureTreeLfExact();
+  }
+
+  /// Exact line lookup for a document whose unit alignment was broken by an
+  /// arbitrary byte edit. Only complete newline units ending at or before the
+  /// requested offset count.
+  Future<int> _lineAtOffsetByScan(int offset) async {
+    final end = offset > _tree.length ? _tree.length : offset;
+    var lines = 0;
+    for (var pos = 0; pos < end;) {
+      final want = end - pos < _readStep ? end - pos : _readStep;
+      final bytes = await readRangeBytes(pos, want);
+      if (bytes.isEmpty) break;
+      final firstUnit = ((pos + _u - 1) ~/ _u) * _u;
+      for (var p = firstUnit;
+          p + _u <= end && p + _u <= pos + bytes.length;
+          p += _u) {
+        if (unitValueAt(bytes, p - pos, _u, _le) == 10) lines++;
+      }
+      pos += bytes.length;
+    }
+    return lines;
+  }
+
+  Future<void> _ensureBoundary(int offset, {bool exactLf = true}) async {
     final loc = _tree.locate(offset);
     if (loc == null || loc.within == 0) return; // EOF or already on a boundary
-    final lfLeft = await _bufNewlines(loc.buffer, loc.bufStart, loc.within);
+    final lfLeft = exactLf
+        ? await _bufNewlines(loc.buffer, loc.bufStart, loc.within)
+        : 0;
     _tree.splitAt(offset, lfLeft);
   }
 
@@ -1048,8 +1180,8 @@ class Document {
     return _countNlUnits(_add, start, start + length);
   }
 
-  // Count newline UNITS in [from, to) of [b], aligned to [from] (ranges here
-  // start at character boundaries, which are unit-aligned).
+  // Count newline units in an aligned, unit-sized range. Arbitrary byte edits
+  // use _recountEditedLf because their piece boundaries need not be aligned.
   int _countNlUnits(List<int> b, int from, int to) {
     final u = _u, le = _le;
     var n = 0;
@@ -1065,12 +1197,14 @@ class Document {
     return Uint8List.fromList(_add.sublist(start, start + length));
   }
 
-  // Decode one line's content bytes with [codec]: strips a trailing \r
-  // unit (CRLF), returns the text plus its byte<->code-unit map (one entry
-  // per code unit + a trailing entry with the content byte length).
-  (String, Uint32List) _decodeLine(List<int> bytes) {
+  // Decode one line's content bytes with [codec]. A trailing CR unit is
+  // stripped only when the caller identified an actual CRLF terminator;
+  // a lone CR at EOF or before other content is document content.
+  (String, Uint32List) _decodeLine(List<int> bytes, {bool stripCR = false}) {
     var b = bytes;
-    if (b.length >= _u && unitValueAt(b, b.length - _u, _u, _le) == 13) {
+    if (stripCR &&
+        b.length >= _u &&
+        unitValueAt(b, b.length - _u, _u, _le) == 13) {
       b = b.sublist(0, b.length - _u);
     }
     final d = codec.decode(b is Uint8List ? b : Uint8List.fromList(b));

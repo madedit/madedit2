@@ -279,6 +279,27 @@ class LargeFile {
 
   Future<int> _offsetOfLineUnlocked(int line) async {
     if (line <= 0) return 0;
+    if (_fullyScanned) {
+      // Once every chunk is scanned, the cumulative table identifies the
+      // chunk containing the requested newline. The final empty line after a
+      // trailing newline is included: its start is EOF.
+      final totalNewlines = _cum[_numChunks];
+      if (line > totalNewlines) return _totalBytes;
+      var lo = 0, hi = _numChunks - 1, c = 0;
+      while (lo <= hi) {
+        final mid = (lo + hi) >> 1;
+        if (_cum[mid + 1] < line) {
+          lo = mid + 1;
+        } else {
+          c = mid;
+          hi = mid - 1;
+        }
+      }
+      return _lineStartForwardUnlocked(
+        c * _chunkSize,
+        line - _cum[c],
+      );
+    }
     final known = _cum[_prefixUpto];
     if (line < known) {
       // Binary search for chunk c: _cum[c] <= line
